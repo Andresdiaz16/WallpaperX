@@ -126,6 +126,15 @@ public:
     // consumer reads it; refill() makes a full set again. A reference to a freed image is dead, and one to
     // the image kept is too.
     bool keepCurrentOnly(int monitorId);
+    // Takes images out of this monitor's ring until `depth` are left, but not the one get() answers nor one of
+    // `held`, so more may be. Waits for nothing: freeRetired() or dropRetired() frees them. Every
+    // reference to an image of the ring is dead afterwards.
+    void shrink(int monitorId, uint32_t depth, const std::vector<uint64_t>& held);
+    // Frees those shrink() took out that the GPU has finished with, and says whether there were any.
+    bool freeRetired();
+    // All of them, waiting for the batches that may draw into them as Device::wait(), whose failure frees none.
+    bool dropRetired();
+    bool holdsRetired() const;
     // Makes this monitor's images `depth` again, the new ones at the size of those it has, which stay as they
     // are, the published one included. Waits for nothing. On a throw it has the images it had. Every
     // reference to one of them is dead afterwards, on a throw too.
@@ -133,8 +142,8 @@ public:
     // How many images this monitor has; 0 for none.
     std::size_t depth(int monitorId) const;
 
-    // The slot holding the frame this monitor last published. Stable until destroy(), keepCurrentOnly()
-    // or refill(): nothing else moves the slots, so a reference outlives any number of renders.
+    // The slot holding the frame this monitor last published. Stable until destroy(), keepCurrentOnly(),
+    // shrink() or refill(): nothing else moves the slots, so a reference outlives any number of renders.
     const OffscreenTarget& get(int monitorId) const;
 
     // Rotates to the next slot and returns it. With depth 1 this returns the same target,
@@ -211,7 +220,7 @@ private:
     std::vector<OffscreenTarget> makeTargets(std::size_t count, uint32_t width, uint32_t height);
 
     // One monitor's images and which of them holds the published frame. A vector sized
-    // at create() and changed only by keepCurrentOnly() and refill(), so the references get() hands out stay
+    // at create() and changed only by keepCurrentOnly(), shrink() and refill(), so the references get() hands out stay
     // valid between those.
     //
     // NOT named `slots`: Qt defines that as an empty macro, and this header is included from
@@ -224,6 +233,9 @@ private:
     Device& m_device;
     VkRenderPass m_renderPass = VK_NULL_HANDLE;
     std::unordered_map<int, Ring> m_targets;
+    // In no ring, with the last batch that may draw into it.
+    struct Retired;
+    std::vector<Retired> m_retired;
 };
 
 // The pass every target's framebuffer is made with, differing only in its load op and the layouts

@@ -7885,8 +7885,8 @@ void runKeptStillChecks(const WallpaperManager::Config& base, const std::vector<
 
     // GOAL: S15.749 -- running out of GPU memory frees the kept still images before an idle video session.
     // CONTROL: control_batch.sh 2026-10-18, phase keptStill, reverted: in retryOnShortageLocked()
-    //       (backend/daemon/wallpaper_manager.cpp) the first step, now `Next next = Next::RetiredSceneParts;`,
-    //       made `Next::IdleVideo` -> this line and the replaced-still line below. Re-run T40b, NVIDIA.
+    //       (backend/daemon/wallpaper_manager.cpp) the first step, `Next next = Next::RetiredImages;`,
+    //       made `Next::IdleVideo` -> this line and the replaced-still line below. Re-run T90b, 2027-01-01, software driver.
     // COVERAGE-ASSERT: the injected shortage is asserted spent.
     g_files.resetCounts();
     manager.requestWallpaper("static", c2, kC);
@@ -8187,7 +8187,7 @@ void runLayoutDragChecks(const WallpaperManager::Config& config) {
     //       for the change, so a frame after the release can only be the held pass's. Fit on a 64x24 screen
     //       blacks the left edge, which the held pass's cover start does not.
     // CONTROL: control_batch.sh 2026-10-18, phase layoutDrag, reverted: in renderPassLocked
-    //       (backend/daemon/wallpaper_manager.cpp) `|| (error.empty() && !keepsFrame && relaidOnlySince(...))`
+    //       (backend/daemon/wallpaper_manager.cpp) `|| (!failure && !keepsFrame && relaidOnlySince(...))`
     //       deleted from `current` -> this line alone.
     {
         const uint64_t before = generation();

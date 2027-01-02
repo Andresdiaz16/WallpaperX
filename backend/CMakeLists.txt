@@ -407,7 +407,7 @@ target_link_libraries(wallpaperx-we-text
     PUBLIC wallpaperx-we-compat
     PRIVATE PkgConfig::FREETYPE PkgConfig::HARFBUZZ PkgConfig::FONTCONFIG PkgConfig::FRIBIDI)
 # Drawing a scene: the one part of the Wallpaper Engine support that needs a device.
-add_library(wallpaperx-we-render STATIC daemon/we_render/scene_renderer.cpp daemon/we_render/scene_sounds.cpp daemon/we_render/scene_video.cpp)
+add_library(wallpaperx-we-render STATIC daemon/we_render/scene_renderer.cpp daemon/we_render/scene_sharing.cpp daemon/we_render/scene_sounds.cpp daemon/we_render/scene_video.cpp)
 target_link_libraries(wallpaperx-we-render PUBLIC wallpaperx-we-compat wallpaperx-we-scripts wallpaperx-we-text wallpaperx-renderer)
 # Its own shaders, held in the program: GLSLC_EXECUTABLE is renderer/CMakeLists.txt's.
 foreach(_wx_shader still.vert still.frag gathered.vert gathered.frag)
@@ -2653,6 +2653,43 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     wallpaperx_add_phase_tests(BASE texture_change TARGET wallpaperx-texture-change-test
         SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/texture_change_test.cpp)
 
+    # A second program reading a screen, also on a card with no room for it.
+    add_executable(wallpaperx-second-reader-test tests/second_reader_test.cpp)
+    target_link_libraries(wallpaperx-second-reader-test PRIVATE wallpaperx-daemon-lib ${CMAKE_DL_LIBS})
+    target_include_directories(wallpaperx-second-reader-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-second-reader-test PRIVATE
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
+        WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+        WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}")
+    add_dependencies(wallpaperx-second-reader-test wallpaperx-shader-compiler)
+    if(WALLPAPERX_FFMPEG_EXECUTABLE)
+        add_dependencies(wallpaperx-second-reader-test wallpaperx-backend-video-fixtures)
+    endif()
+    set_target_properties(wallpaperx-second-reader-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        target_link_libraries(wallpaperx-second-reader-test PRIVATE wallpaperx-frame-import)
+        target_compile_definitions(wallpaperx-second-reader-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)
+    endif()
+    wallpaperx_add_phase_tests(BASE second_reader TARGET wallpaperx-second-reader-test
+        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/second_reader_test.cpp)
+
+    # What scenes hold together: the memory of their canvases, the pictures of a package, and what goes first when memory is short.
+    add_executable(wallpaperx-scene-sharing-test tests/scene_sharing_test.cpp)
+    target_link_libraries(wallpaperx-scene-sharing-test PRIVATE wallpaperx-daemon-lib ${CMAKE_DL_LIBS})
+    target_include_directories(wallpaperx-scene-sharing-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-scene-sharing-test PRIVATE
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
+        WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+        WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}")
+    add_dependencies(wallpaperx-scene-sharing-test wallpaperx-shader-compiler wallpaperx-daemon)
+    set_target_properties(wallpaperx-scene-sharing-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        target_link_libraries(wallpaperx-scene-sharing-test PRIVATE wallpaperx-frame-import)
+        target_compile_definitions(wallpaperx-scene-sharing-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)
+    endif()
+    wallpaperx_add_phase_tests(BASE scene_sharing TARGET wallpaperx-scene-sharing-test
+        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/scene_sharing_test.cpp)
+
     # What they do while another application plays audio, against a private PipeWire of each phase's own.
     add_executable(wallpaperx-other-app-audio-test tests/other_app_audio_test.cpp)
     target_link_libraries(wallpaperx-other-app-audio-test PRIVATE wallpaperx-daemon-lib
@@ -3253,7 +3290,7 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
                                 declare declare-refused declare-monitor declare-daemon unique-name lost-import
                                 protocol restart-pending pending-monitor pending-offscreen no-owner no-item
                                 asking-monitor startup-no-daemon late-acquire newer-reply newer-failure
-                                stopped)
+                                stopped stands-still shallower-ring)
                 set(cache_environment "QT_QPA_PLATFORM=wayland\;xcb\;offscreen;QT_NO_XDG_DESKTOP_PORTAL=1")
                 if(cache_phase STREQUAL "handover-modifier")
                     set(cache_environment "${cache_environment};WALLPAPERX_FORCE_HANDLE_TYPE=dmabuf")

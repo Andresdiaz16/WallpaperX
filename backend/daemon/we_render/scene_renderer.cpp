@@ -2233,7 +2233,7 @@ struct SceneRenderer::Retired {
     std::vector<CanvasImage> images;
     // Kept ones' pictures, each with its own memory.
     std::vector<std::pair<AllocatedImage, CanvasImage>> kept;
-    AllocatedMemory memory;
+    ScratchMemory::Share memory;
     // Text pictures, or only the staging of ones now sent.
     std::vector<TextImage> texts;
     // The same of album pictures.
@@ -2339,6 +2339,8 @@ private:
         // Its compressed copy, where it is held as one.
         std::optional<PictureCopy> copy;
         std::string error;
+        // It is the package's own, not the user's or the install's.
+        bool packaged = false;
         // It is a video: `file` then only describes the picture it is drawn into, and it is `unopened` until playerOf().
         bool video = false;
         std::optional<VideoFile> unopened;
@@ -3088,7 +3090,8 @@ private:
                 parsed.error = std::format("{} is not a texture it can read: {}", shown(*file), texture.error());
             } else {
                 parsed.file = std::move(*texture);
-                if (m_copies != nullptr && bytes->origin == SceneFiles::Origin::Package && r.m_device->textureCompressionBC()) {
+                parsed.packaged = bytes->origin == SceneFiles::Origin::Package;
+                if (m_copies != nullptr && parsed.packaged && r.m_device->textureCompressionBC()) {
                     parsed.copy = m_copies->copyOf(*file, parsed.file->texture());
                 }
             }
@@ -5585,7 +5588,7 @@ private:
         std::map<std::size_t, std::size_t> videoOf;
         for (std::size_t i = 0; i < used.size(); ++i) {
             Parsed& parsed = m_parsed[used[i]];
-            uploadTexture(*parsed.file, parsed.copy ? &*parsed.copy : nullptr, plan.shapes[i], m_parsedName[used[i]], std::move(parsed.player));
+            uploadTexture(parsed, plan.shapes[i], m_parsedName[used[i]]);
             uploadedIndex.emplace(used[i], r.m_textures.size() - 1);
             if (SceneVideo* const player = r.m_textures.back()->video.get()) {
                 videoOf.emplace(r.m_textures.size() - 1, r.m_videos.size());
@@ -5773,10 +5776,19 @@ private:
         r.m_device->immediateSubmit([&](VkCommandBuffer cmd) { recordLevelCopies(cmd, staging.buffer, image, copies); });
     }
 
-    // `copy`, when the shape is copied, is what it is held as. `video` draws into it where it is one, its first picture at once.
-    void uploadTexture(const TextureFile& file, const PictureCopy* copy, const TextureShape& shape, const std::string& name,
-                       std::unique_ptr<SceneVideo> video)
+    // What SharedPictures knows a picture of the package by: the package's file as it was opened, the name in it, and all that makes
+    // the image what it is.
+    std::string sharedName(const std::string& name, const TextureShape& shape, std::size_t image) const
     {
+        const std::vector<HeldLevel>& levels = shape.images[image].levels;
+        return std::format("{} {} {} {} {} {} {}x{} {}", identityText(m_files.package().identity()), name, int(heldFormat(shape)), shape.copied,
+                           shape.halved, image, levels.front().width, levels.front().height, levels.size());
+    }
+
+    // Where the shape is copied, it is held as its compressed copy. Where it is a video, that draws into it, its first picture at once.
+    void uploadTexture(Parsed& parsed, const TextureShape& shape, const std::string& name)
+    {
+        const TextureFile& file = *parsed.file;
         const we::Texture& texture = file.texture();
         Uploaded& held = emplaceTexture(name, shape);
         held.pictureWidth = texture.pictureWidth;
@@ -5785,36 +5797,42 @@ private:
         held.frameEnds = frameEndsOf(texture);
         held.sampler = r.m_samplers[(texture.nearestFilter() ? 2 : 0) + (texture.clampToEdge() ? 1 : 0)];
         for (const TextureImage& image : texture.images) held.stored.push_back({image.levels.front().width, image.levels.front().height});
-        if (video) {
+        if (parsed.player) {
             const HeldLevel& size = shape.images.front().levels.front();
             VkImageCreateInfo info = sampledImageInfo(OffscreenTargetManager::kFormat, size.width, size.height, 1);
             info.usage = OffscreenTargetManager::kUsage;
             held.images.push_back(r.m_device->memory().createImage(info, "scene-video"));
             held.views.push_back(createView(held.images.back().image, OffscreenTargetManager::kFormat, 1));
-            held.video = std::move(video);
+            held.video = std::move(parsed.player);
             held.video->drawOnto(held.images.back(), held.views.back(), size.width, size.height, m_videoMeans.withoutRoom, [this] { m_giveWay.step(); });
             return;
         }
         for (std::size_t i = 0; i < texture.images.size(); ++i) {
             const auto& levels = shape.images[i].levels;
-            held.images.push_back(createImage(shape, i));
-            copyLevels(held.images.back().image, name, shape, levels, [&](std::size_t level) {
-                if (shape.copied) {
-                    auto blocks = copy->level(texture, i, shape.images[i].firstLevel + level);
-                    if (!blocks) {
-                        throw PictureCopyUnreadable(
-                            std::format("SceneRenderer: the compressed copy of the texture {} {}", shown(name), blocks.error()));
+            SharedPictures& pictures = r.m_sharing->pictures;
+            const std::string shared = parsed.packaged ? sharedName(name, shape, i) : std::string();
+            AllocatedImage& image = held.images.emplace_back(shared.empty() ? AllocatedImage{} : pictures.hold(shared));
+            if (image.image == VK_NULL_HANDLE) {
+                image = createImage(shape, i);
+                copyLevels(image.image, name, shape, levels, [&](std::size_t level) {
+                    if (shape.copied) {
+                        auto blocks = parsed.copy->level(texture, i, shape.images[i].firstLevel + level);
+                        if (!blocks) {
+                            throw PictureCopyUnreadable(
+                                std::format("SceneRenderer: the compressed copy of the texture {} {}", shown(name), blocks.error()));
+                        }
+                        return std::move(*blocks);
                     }
-                    return std::move(*blocks);
-                }
-                auto decoded = heldLevel(file, shape, i, level);
-                if (!decoded) {
-                    throw WallpaperContentError(
-                        std::format("SceneRenderer: the texture {} does not decode: {}", shown(name), decoded.error()));
-                }
-                return std::move(*decoded);
-            });
-            held.views.push_back(createView(held.images.back().image, heldFormat(shape), std::uint32_t(levels.size())));
+                    auto decoded = heldLevel(file, shape, i, level);
+                    if (!decoded) {
+                        throw WallpaperContentError(
+                            std::format("SceneRenderer: the texture {} does not decode: {}", shown(name), decoded.error()));
+                    }
+                    return std::move(*decoded);
+                });
+                if (!shared.empty()) pictures.offer(shared, image);
+            }
+            held.views.push_back(createView(image.image, heldFormat(shape), std::uint32_t(levels.size())));
         }
     }
 
@@ -6214,7 +6232,8 @@ std::uint64_t sceneMemoryLimit(const Device& device)
 SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
                              std::span<const Setting> settings, std::optional<FirstTarget> first, GiveWay& giveWay,
                              const SceneMemory& memory, SceneScripting* scripting, const ChosenTextureReader& chosen, const SceneVideoMeans& videos)
-    : m_device(&device), m_notDrawn(we::notDrawn(scene)), m_unmet(scene.unmet), m_settings(settings), m_albums(std::make_unique<std::array<AlbumImage, 2>>())
+    : m_device(&device), m_notDrawn(we::notDrawn(scene)), m_unmet(scene.unmet), m_settings(settings), m_albums(std::make_unique<std::array<AlbumImage, 2>>()),
+      m_sharing(memory.sharing ? memory.sharing : std::make_shared<SceneSharing>(device.memory()))
 {
     m_device->assertGpuThread("SceneRenderer::SceneRenderer");
     noteScriptsNotRun(scene);
@@ -6287,7 +6306,7 @@ void SceneRenderer::releaseObjects() noexcept
         for (VkImageView view : texture->views) {
             if (view) vkDestroyImageView(vk, view, nullptr);
         }
-        for (AllocatedImage& image : texture->images) m_device->memory().destroyImage(image);
+        for (AllocatedImage& image : texture->images) m_sharing->pictures.release(image);
     }
     m_textures.clear();
     for (TextLayer& text : m_texts) releaseText(text.picture);
@@ -6372,7 +6391,7 @@ void SceneRenderer::releaseShared(CanvasImage& canvas) noexcept
 }
 
 // Their images, views and framebuffers, and the block; what the canvases are stays.
-void SceneRenderer::releaseCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory) noexcept
+void SceneRenderer::releaseCanvases(std::vector<Canvas>& canvases, ScratchMemory::Share& memory) noexcept
 {
     for (Canvas& canvas : canvases) {
         releaseShared(canvas.shared);
@@ -6382,7 +6401,7 @@ void SceneRenderer::releaseCanvases(std::vector<Canvas>& canvases, AllocatedMemo
             m_device->memory().destroyImage(canvas.owned[p]);
         }
     }
-    m_device->memory().freeMemory(memory);
+    m_sharing->scratch.release(memory);
 }
 
 void SceneRenderer::releaseRetired(Retired& retired) noexcept
@@ -6399,7 +6418,7 @@ void SceneRenderer::releaseRetired(Retired& retired) noexcept
     for (AlbumImage& image : retired.albums) releaseAlbum(image);
     retired.albums.clear();
     m_device->memory().destroyBuffer(retired.particles);
-    m_device->memory().freeMemory(retired.memory);
+    m_sharing->scratch.release(retired.memory);
     retired.bytes = 0;
     for (VkDescriptorPool pool : retired.pools) vkDestroyDescriptorPool(m_device->device(), pool, nullptr);
     retired.pools.clear();
@@ -7430,7 +7449,7 @@ void SceneRenderer::logCanvasesShort(const char* why)
 
 // Every canvas not kept lies in one block, as layOut() says, and is drawn over what another left there (from VK_IMAGE_LAYOUT_UNDEFINED, which
 // record() keeps to).
-VkDeviceSize SceneRenderer::makeSharedCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory)
+VkDeviceSize SceneRenderer::makeSharedCanvases(std::vector<Canvas>& canvases, ScratchMemory::Share& memory, bool move)
 {
     const VkDevice vk = m_device->device();
     VkImageCreateInfo info = canvasImageInfo();
@@ -7453,11 +7472,12 @@ VkDeviceSize SceneRenderer::makeSharedCanvases(std::vector<Canvas>& canvases, Al
     for (std::size_t i = 0; i < canvases.size(); ++i) canvases[i].offset = lying[i].offset;
     if (block.size > 0) {
         if (block.memoryTypeBits == 0) throw std::runtime_error("SceneRenderer: no memory type holds every effect canvas");
-        memory = m_device->memory().allocateMemory(block, "scene-effect-canvases");
+        ScratchMemory& scratch = m_sharing->scratch;
+        memory = move ? scratch.takeBest(m_canvasMemory) : scratch.take(block, m_canvasMemory);
     }
     for (Canvas& canvas : canvases) {
         if (canvas.kept) continue;
-        m_device->memory().bindImage(memory, canvas.shared.image, canvas.offset);
+        m_device->memory().bindImage(memory.memory, canvas.shared.image, canvas.offset);
         finishCanvas(canvas.shared, canvas.width, canvas.height);
     }
     return block.size;
@@ -7469,10 +7489,10 @@ void SceneRenderer::remake(const CanvasSizes& sizes)
     remake(sizes, none);
 }
 
-void SceneRenderer::remake(const CanvasSizes& sizes, std::vector<std::pair<std::size_t, TextImage>>& texts, std::array<AlbumImage, 2>* albums)
+void SceneRenderer::remake(const CanvasSizes& sizes, std::vector<std::pair<std::size_t, TextImage>>& texts, std::array<AlbumImage, 2>* albums, bool move)
 {
     // None at all when their sizes stand.
-    std::vector<Canvas> made(sizes == madeSizes() ? 0 : m_canvases.size());
+    std::vector<Canvas> made(sizes == madeSizes() && !move ? 0 : m_canvases.size());
     // Kept ones hold a picture no later frame draws again, so one of the size asked stays.
     const auto stays = [&](std::size_t i) {
         return m_canvases[i].kept && m_canvases[i].width == made[i].width && m_canvases[i].height == made[i].height;
@@ -7496,7 +7516,7 @@ void SceneRenderer::remake(const CanvasSizes& sizes, std::vector<std::pair<std::
             r.releaseRetired(parts);
         }
     } fresh{*this, made};
-    const VkDeviceSize blockBytes = made.empty() ? 0 : makeSharedCanvases(made, fresh.parts.memory);
+    const VkDeviceSize blockBytes = made.empty() ? 0 : makeSharedCanvases(made, fresh.parts.memory, move);
     for (std::size_t i = 0; i < made.size(); ++i) {
         if (made[i].kept && !stays(i)) makeKept(made[i]);
     }
@@ -7523,7 +7543,8 @@ void SceneRenderer::remake(const CanvasSizes& sizes, std::vector<std::pair<std::
     const std::uint64_t before = countedBytes(madeSizes());
 
     // Nothing below throws.
-    ++m_given;
+    // Where the canvases lie shows in no picture.
+    if (!move) ++m_given;
     std::uint64_t keptStaying = 0;
     for (std::size_t i = 0; i < made.size(); ++i) {
         Canvas& canvas = m_canvases[i];
@@ -7547,7 +7568,9 @@ void SceneRenderer::remake(const CanvasSizes& sizes, std::vector<std::pair<std::
     if (!made.empty()) {
         retired.memory = std::exchange(m_canvasMemory, std::exchange(fresh.parts.memory, {}));
         m_canvasBytes = blockBytes;
+        // What these took, as the limit counts: the size of the block may be another scene's doing.
         retired.bytes = before - keptStaying;
+        m_sharing->scratch.leave(retired.memory);
     }
     for (auto& [text, image] : texts) {
         TextImage old = std::exchange(m_texts[text].picture, std::exchange(image, {}));
@@ -8028,6 +8051,27 @@ std::optional<std::chrono::steady_clock::time_point> SceneRenderer::unfittedSinc
 {
     if (!unfittedNeed()) return std::nullopt;
     return m_resizedAt;
+}
+
+std::optional<std::chrono::steady_clock::time_point> SceneRenderer::canvasMoveDue() { return m_sharing->scratch.moveDue(m_canvasMemory); }
+
+bool SceneRenderer::moveCanvases()
+{
+    m_device->assertGpuThread("SceneRenderer::moveCanvases");
+    if (!canvasMoveDue()) return false;
+    freeRetired();
+    ScratchMemory& scratch = m_sharing->scratch;
+    std::vector<std::pair<std::size_t, TextImage>> none;
+    const auto move = [&] {
+        remake(madeSizes(), none, nullptr, true);
+        scratch.moved();
+    };
+    try {
+        return fits(CanvasShortfall::DrawSmaller, move, [&](const char* why) { scratch.moveRefused(m_canvasMemory, why); });
+    } catch (const std::exception&) {
+        scratch.putOffMove(m_canvasMemory);
+        throw;
+    }
 }
 
 bool SceneRenderer::fitExactly()
@@ -10260,6 +10304,13 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     }
     m_pointerBefore = std::exchange(m_pointerDrawn, m_pointer);
 
+    if (m_canvasMemory.memory.allocation != nullptr) {
+        // The canvases lie where other renderers' do, whose frames may still be drawn (ScratchMemory).
+        const VkMemoryBarrier others{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT,
+                                     VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &others, 0, nullptr, 0,
+                             nullptr);
+    }
     sendTexts(cmd);
     sendAlbums(cmd);
     clearKept(cmd);

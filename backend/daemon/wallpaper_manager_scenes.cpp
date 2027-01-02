@@ -225,6 +225,15 @@ void WallpaperManager::blameFirstMember(SceneSession& session) noexcept {
     }
 }
 
+void WallpaperManager::noteSceneFailure(const char* what, bool faultIsHealth) noexcept {
+    try {
+        const RenderFailure failure = classifyFailure();
+        if (faultIsHealth && failure.gpuFault) recordHealth(&DaemonHealth::gpu, HealthStatus::Fail, failure.error);
+        std::fprintf(stderr, "wallpaperx-daemon: %s: %s\n", what, sanitizeForLog(failure.error, 1024).c_str());
+    } catch (const std::exception&) {
+    }
+}
+
 void WallpaperManager::keepSceneViewsLocked(SceneSession& session) noexcept {
     std::array<we::SceneRenderer::View, we::SceneRenderer::kMaxViews> views;
     std::size_t count = 0;
@@ -236,16 +245,8 @@ void WallpaperManager::keepSceneViewsLocked(SceneSession& session) noexcept {
         const SceneSession::Working drawing(session);
         session.renderer->keep(std::span(views.data(), count));
     } catch (const std::exception&) {
-        try {
-            const RenderFailure failure = classifyFailure();
-            if (failure.gpuFault) recordHealth(&DaemonHealth::gpu, HealthStatus::Fail, failure.error);
-            std::fprintf(stderr,
-                         "wallpaperx-daemon: a scene could not fit what it holds to the screens showing it -- what "
-                         "it could not free stays held, and its effects keep their canvases' size, until it is tried "
-                         "again: %s\n",
-                         sanitizeForLog(failure.error, 1024).c_str());
-        } catch (const std::exception&) {
-        }
+        noteSceneFailure("a scene could not fit what it holds to the screens showing it -- what it could not free stays held, "
+                         "and its effects keep their canvases' size, until it is tried again");
     }
 }
 
@@ -254,15 +255,7 @@ bool WallpaperManager::fitSceneCanvasesLocked(SceneSession& session, ClockRound&
         const SceneSession::Working drawing(session);
         if (!session.renderer->fitExactly()) return false;
     } catch (const std::exception&) {
-        try {
-            const RenderFailure failure = classifyFailure();
-            if (failure.gpuFault) recordHealth(&DaemonHealth::gpu, HealthStatus::Fail, failure.error);
-            std::fprintf(stderr,
-                         "wallpaperx-daemon: a scene's effects could not be made the size of the screen; drawn as they "
-                         "were until its size changes again: %s\n",
-                         sanitizeForLog(failure.error, 1024).c_str());
-        } catch (const std::exception&) {
-        }
+        noteSceneFailure("a scene's effects could not be made the size of the screen; drawn as they were until its size changes again");
         return false;
     }
     // Every screen shows the canvases before until it is drawn again, a playing one too: its next change may be far off.
@@ -285,6 +278,16 @@ bool WallpaperManager::fitSceneCanvasesLocked(SceneSession& session, ClockRound&
         round.retry.push_back(member.monitorId);
     }
     return owed;
+}
+
+bool WallpaperManager::moveSceneCanvasesLocked(SceneSession& session) noexcept {
+    try {
+        const SceneSession::Working moving(session);
+        return session.renderer->moveCanvases();
+    } catch (const std::exception&) {
+        noteSceneFailure("a scene's effects could not be brought together with the others' in graphics memory", /*faultIsHealth=*/false);
+        return false;
+    }
 }
 
 void WallpaperManager::putToUseLocked(SceneSession& made) {
@@ -1010,6 +1013,7 @@ WallpaperManager::SceneSession WallpaperManager::buildSceneLocked(SceneBuild& bu
     videos.hooks.ready = [this] { wakeClock(); };
     bool hasVideos = false;
     videos.met = &hasVideos;
+    if (!m_scenes->sharing) m_scenes->sharing = std::make_shared<we::SceneSharing>(m_device->memory());
     const auto attempt = [&] {
         retryOnShortageLocked(Relief::KeptStillsThenIdleSession, [&] {
             const SceneBuild::Named named(m_config.stateDir, build);
@@ -1017,7 +1021,7 @@ WallpaperManager::SceneSession WallpaperManager::buildSceneLocked(SceneBuild& bu
             built.renderer.reset();
             built.renderer = std::make_unique<we::SceneRenderer>(
                 *m_device, *build.scene, build.item->files, *m_scenes->compiler, build.settings, first, breaks,
-                we::SceneMemory{.limit = std::nullopt, .textures = build.textures, .copies = copies ? &*copies : nullptr},
+                we::SceneMemory{.limit = std::nullopt, .textures = build.textures, .copies = copies ? &*copies : nullptr, .sharing = m_scenes->sharing},
                 &build.scripting, chosen, videos);
             built.renderer->setPostProcessing(postProcessing);
             if (ready) ready(built);
@@ -1613,13 +1617,17 @@ void WallpaperManager::settleSceneStatusLocked(SceneSession& session) noexcept {
 }
 
 bool WallpaperManager::dropRetiredScenePartsLocked() {
-    bool dropped = false;
-    for (auto& [id, session] : m_scenes->sessions) {
-        if (!session.renderer->holdsRetired()) continue;
-        session.renderer->dropRetired();
-        dropped = true;
-    }
-    return dropped;
+    const bool retired = std::ranges::any_of(m_scenes->sessions, [](const auto& entry) { return entry.second.renderer->holdsRetired(); });
+    const VkDeviceSize before = m_device->memory().held();
+    const auto drop = [&] {
+        for (auto& [id, session] : m_scenes->sessions) session.renderer->dropRetired();
+    };
+    // First, as a move takes memory before it gives any back.
+    drop();
+    // All of them before what they left goes: the last to leave a block is what frees it.
+    for (auto& [id, session] : m_scenes->sessions) moveSceneCanvasesLocked(session);
+    drop();
+    return retired || m_device->memory().held() < before;
 }
 
 void WallpaperManager::prepareSceneViewLocked(SceneSession& session, OutputSize size, const Placement& drawnWith,
@@ -2152,13 +2160,12 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                                (changes && session.scriptsNext() && session.lastDrawn && now - *session.lastDrawn < kScriptedFrameSoon);
         if (!frameSoon && session.renderer->holdsRetired()) keepSceneViewsLocked(session);
         // After every keep of the round, any of which can change what the canvases are asked.
-        if (const auto since = session.renderer->unfittedSince()) {
-            const SteadyTime fitAt = *since + kCanvasSettle;
-            if (fitAt <= std::chrono::steady_clock::now()) {
-                owed = fitSceneCanvasesLocked(session, round) || owed;
-            } else {
-                sooner(fitAt);
-            }
+        if (const auto since = session.renderer->unfittedSince(); since && *since + kCanvasSettle <= std::chrono::steady_clock::now()) {
+            owed = fitSceneCanvasesLocked(session, round) || owed;
+        }
+        if (const auto due = session.renderer->canvasMoveDue(); due && *due <= std::chrono::steady_clock::now()) {
+            // No frame is owed for it, and with none soon the next round lets go of the memory they were in.
+            if (moveSceneCanvasesLocked(session) && !frameSoon) sooner(now);
         }
 
         // Asked after the scripts ran, as nothing need bring another round.
@@ -2218,6 +2225,13 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
         } else {
             releaseSceneSessionLocked(sessionId, watchedStill ? SceneGivenBack::StillKept : SceneGivenBack::Idle);
         }
+    }
+
+    // When to fit or move next. After every turn: a later one, or the end of a session, may have changed which memory is best for an
+    // earlier one's canvases.
+    for (const auto& [id, session] : scenes.sessions) {
+        if (const auto since = session.renderer->unfittedSince()) sooner(*since + kCanvasSettle);
+        if (const auto due = session.renderer->canvasMoveDue()) sooner(*due);
     }
 
     // After the frames, which may have shown or hidden what reads it.

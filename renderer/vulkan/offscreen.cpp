@@ -60,6 +60,11 @@ void IRenderer::submit(Device& device, const std::function<void(VkCommandBuffer)
     static_cast<void>(device.submit(recordBatch));
 }
 
+struct OffscreenTargetManager::Retired {
+    OffscreenTarget target;
+    Device::SubmitTicket lastUse;
+};
+
 OffscreenTargetManager::OffscreenTargetManager(Device& device) : m_device(device) {
     createRenderPass();
 }
@@ -69,6 +74,7 @@ OffscreenTargetManager::~OffscreenTargetManager() {
     for (auto& [id, ring] : m_targets) {
         for (OffscreenTarget& target : ring.images) all.push_back(&target);
     }
+    for (Retired& retired : m_retired) all.push_back(&retired.target);
     static_cast<void>(destroyTargets(all));
 
     // Every render batch's command buffer names this render pass, so it is under the same rule
@@ -373,6 +379,35 @@ bool OffscreenTargetManager::keepCurrentOnly(int monitorId) {
     ring.current = 0;
     return true;
 }
+
+void OffscreenTargetManager::shrink(int monitorId, uint32_t depth, const std::vector<uint64_t>& held) {
+    m_device.assertGpuThread("OffscreenTargetManager::shrink");
+    Ring& ring = m_targets.at(monitorId);
+    const uint64_t current = ring.images[ring.current].bufferId;
+    m_retired.reserve(m_retired.size() + ring.images.size());
+    for (std::size_t slot = ring.images.size(); slot-- > 0 && ring.images.size() > depth;) {
+        OffscreenTarget& image = ring.images[slot];
+        if (image.bufferId == current || std::ranges::contains(held, image.bufferId)) continue;
+        m_retired.push_back({std::move(image), m_device.lastSubmission()});
+        ring.images.erase(ring.images.begin() + static_cast<std::ptrdiff_t>(slot));
+    }
+    ring.current = static_cast<std::size_t>(std::ranges::find(ring.images, current, &OffscreenTarget::bufferId) - ring.images.begin());
+}
+
+bool OffscreenTargetManager::freeRetired() {
+    return std::erase_if(m_retired, [this](Retired& retired) {
+        if (!m_device.hasCompleted(retired.lastUse)) return false;
+        dropTarget(retired.target);
+        return true;
+    }) > 0;
+}
+
+bool OffscreenTargetManager::dropRetired() {
+    for (const Retired& retired : m_retired) m_device.wait(retired.lastUse);
+    return freeRetired();
+}
+
+bool OffscreenTargetManager::holdsRetired() const { return !m_retired.empty(); }
 
 void OffscreenTargetManager::refill(int monitorId, uint32_t depth) {
     m_device.assertGpuThread("OffscreenTargetManager::refill");

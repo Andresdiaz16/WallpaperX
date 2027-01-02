@@ -40,13 +40,13 @@ std::optional<QString> previewIdOf(const QUrl& source);
 // picture's own size. Safe on any thread.
 QImage previewStill(const QString& id, const QSize& requestedSize, QSize* size = nullptr);
 
-// Serves image://wallpaperx-preview/<id>, where the id comes from Wallpaper::previewSource(): previewStill().
-// Runs on QML's image loader threads.
+// Serves image://wallpaperx-preview/<id>, where the id comes from Wallpaper::previewSource(): previewStill(),
+// held whole only until it is a texture, and compressed from then on. Runs on QML's image loader threads.
 class PreviewImageProvider : public QQuickImageProvider {
 public:
     PreviewImageProvider();
 
-    QImage requestImage(const QString& id, QSize* size, const QSize& requestedSize) override;
+    QQuickTextureFactory* requestTexture(const QString& id, QSize* size, const QSize& requestedSize) override;
 };
 
 } // namespace wallpaperx

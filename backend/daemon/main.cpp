@@ -31,6 +31,7 @@
 #include <system_error>
 #include <thread>
 
+#include <malloc.h>
 #include <pthread.h>
 #include <sysexits.h>
 #include <unistd.h>
@@ -682,6 +683,10 @@ int serve(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // A block this large goes back to the system when it is freed, and so does the free end of each thread's arena. By itself
+    // glibc raises both sizes to follow the largest block freed so far, up to 32 and 64 MiB, and malloc_trim() leaves those ends.
+    ::mallopt(M_MMAP_THRESHOLD, 1 << 20);
+    ::mallopt(M_TRIM_THRESHOLD, 2 << 20);
     // Before the log writer exists, the writer being one of the threads this protects.
     const auto fatal = [](std::string_view line) {
         ssize_t ignored = ::write(STDERR_FILENO, line.data(), line.size());

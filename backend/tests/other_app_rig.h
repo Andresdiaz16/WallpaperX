@@ -5,7 +5,8 @@
 // A manager and its render worker, told what other applications do as DbusService tells it, for the tests of what
 // the wallpapers do meanwhile (other_app_fullscreen_test, other_app_audio_test, texture_change_test, picture_copies_test) and
 // of scene_scripts_test. It defines
-// vkCreateImage and vkDestroyImage, to count the daemon's own images and refuse some, so one source file of a
+// vkCreateImage and vkDestroyImage, to count the daemon's own images and refuse some, and
+// vkCreateDescriptorSetLayout and vkDestroyDescriptorSetLayout, to count its scenes, so one source file of a
 // binary includes it.
 
 #include "daemon/render_worker.h"
@@ -54,6 +55,19 @@ inline std::map<VkImage, VkFormat> g_formats;  // of the same images
 inline std::atomic<int> g_made{0};
 inline std::atomic<int> g_destroyed{0};
 
+// The descriptor set layouts of the daemon's scenes, each made as often as it says: a driver may give two alike one handle.
+// Under g_imagesMutex.
+inline std::map<VkDescriptorSetLayout, int> g_sceneLayouts;
+inline std::atomic<int> g_scenesMade{0};
+
+// A scene's is the only one whose uniforms are bound at an offset of each draw's.
+inline bool isOfScene(const VkDescriptorSetLayoutCreateInfo& info) {
+    for (uint32_t i = 0; i < info.bindingCount; ++i) {
+        if (info.pBindings[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) return true;
+    }
+    return false;
+}
+
 // Asked of each image the daemon is about to make, on the thread that makes it and with no lock held; false
 // answers the daemon that the card has no memory for it.
 using ImageGate = std::function<bool(const VkImageCreateInfo&)>;
@@ -97,6 +111,29 @@ extern "C" void vkDestroyImage(VkDevice device, VkImage image, const VkAllocatio
     if (real != nullptr) real(device, image, allocator);
 }
 
+extern "C" VkResult vkCreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo* info,
+                                                const VkAllocationCallbacks* allocator, VkDescriptorSetLayout* layout) {
+    static const auto real = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(::dlsym(RTLD_NEXT, "vkCreateDescriptorSetLayout"));
+    if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult result = real(device, info, allocator, layout);
+    if (result == VK_SUCCESS && wallpaperx::testing::other_app::isOfScene(*info)) {
+        std::lock_guard<std::mutex> lock(wallpaperx::testing::other_app::g_imagesMutex);
+        ++wallpaperx::testing::other_app::g_sceneLayouts[*layout];
+        wallpaperx::testing::other_app::g_scenesMade.fetch_add(1);
+    }
+    return result;
+}
+
+extern "C" void vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout layout, const VkAllocationCallbacks* allocator) {
+    static const auto real = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(::dlsym(RTLD_NEXT, "vkDestroyDescriptorSetLayout"));
+    {
+        std::lock_guard<std::mutex> lock(wallpaperx::testing::other_app::g_imagesMutex);
+        auto& held = wallpaperx::testing::other_app::g_sceneLayouts;
+        if (const auto it = held.find(layout); it != held.end() && --it->second == 0) held.erase(it);
+    }
+    if (real != nullptr) real(device, layout, allocator);
+}
+
 namespace wallpaperx::testing::other_app {
 
 struct Size {
@@ -122,6 +159,17 @@ inline int imagesOf(Size size, VkFormat format) {
 inline int imagesInAll() {
     std::lock_guard<std::mutex> lock(g_imagesMutex);
     return static_cast<int>(g_images.size());
+}
+
+// How many scenes the daemon holds built, of whatever item; one being built counts. Not to be told from a package's
+// pictures, which the scenes that show it hold once between them. Each scene makes one layout as it is built and destroys it
+// as it goes. Were that ever shared as well, a check that expects more than one scene would go red: a check that expects ONE
+// scene for two screens therefore needs one of the other kind in the same test.
+inline int scenesHeld() {
+    std::lock_guard<std::mutex> lock(g_imagesMutex);
+    int n = 0;
+    for (const auto& [layout, times] : g_sceneLayouts) n += times;
+    return n;
 }
 
 inline std::string asset(const char* name) { return std::string(WALLPAPERX_VIDEO_ASSET_DIR) + "/" + name; }

@@ -48,10 +48,6 @@ void runWhenIdle() {
     ::syscall(SYS_ioprio_set, kWhoThread, 0, kClassIdle);
 }
 
-std::string identityText(const FileIdentity& file) {
-    return std::format("{}:{}:{}:{}", file.device, file.inode, file.size, file.modifiedNs);
-}
-
 unsigned encodingThreads() {
     const unsigned processors = std::max(std::thread::hardware_concurrency(), 1u);
     return std::clamp(processors / 4, 1u, 4u);

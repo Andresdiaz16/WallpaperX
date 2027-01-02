@@ -171,6 +171,8 @@ enum class Phase {
     NewerReply,
     NewerFailure,
     Stopped,
+    StandsStill,
+    ShallowerRing,
 };
 
 struct PhaseName {
@@ -220,6 +222,8 @@ constexpr PhaseName kPhases[] = {
     {Phase::NewerFailure, "newer-failure",
      "S15.351 (a failed hand-over with a newer reply already in asks nothing more)"},
     {Phase::Stopped, "stopped", "P4.399, P4.415 (during a stop and over a restart the picture stays; every other import goes)"},
+    {Phase::StandsStill, "stands-still", "P4.764 (a picture that stands still keeps its import alone; every picture after it is shown)"},
+    {Phase::ShallowerRing, "shallower-ring", "P4.764 (images the daemon no longer serves are let go of; every picture is shown)"},
 };
 
 // The private bus seen from outside, for the whole run, so the end of main can say whether any frame
@@ -484,7 +488,8 @@ bool runPhase(const PhaseName& which) {
         // image is the point.
         size_t imageCount = 1;
         if (phase == Phase::Counts || phase == Phase::StaleDaemon || phase == Phase::StaleMonitor ||
-            phase == Phase::Offscreen || phase == Phase::Declare || phase == Phase::Stopped) {
+            phase == Phase::Offscreen || phase == Phase::Declare || phase == Phase::Stopped ||
+            phase == Phase::StandsStill || phase == Phase::ShallowerRing) {
             imageCount = wallpaperx::kTargetDepth;
         } else if (phase == Phase::Pixels || phase == Phase::HandOverModifier || phase == Phase::DeclareMonitor ||
                    phase == Phase::DeclareDaemon || phase == Phase::RestartPending) {
@@ -1464,6 +1469,89 @@ bool runPhase(const PhaseName& which) {
                 return true;
             }
 
+            case Phase::StandsStill: {
+                // GOAL: P4.764 -- five seconds after its last picture the item keeps the import on the screen alone; every picture after that is
+                //       shown, also one asked for before the pass that frees the others.
+                // WHY-THIS-SHAPE: passes run only where this calls them, so the third part has the wish to free, the request, the pass and the
+                //       answer in the order that loses a picture whose memory the daemon leaves out. A lost one is asked for again and shown after
+                //       all, so the losses are read, not only the picture.
+                // CONTROL: control_batch.sh 2027-01-01 (T90b), on the card, each alone, restored green; backend/kde/wallpaperx_item.cpp: takeFrameReply()
+                //       not starting m_standsStillTimer -> "FAIL: a picture that stands still keeps its import alone ..."; forgetStaleImports() not
+                //       clearing m_knownImports -> "FAIL: a picture asked for before the pass ... (1 lost)"; updatePaintNode() listing
+                //       the imports before it frees them -> "FAIL: every picture after the letting go is shown ...".
+                // COVERAGE-ASSERT: the pass between the request and its answer freed every other import.
+                TextureWatch watch(&scene.window);
+                if (!importWholeRing(scene, stub, bus, watch, imageCount)) return true;
+                QSGTexture* drawn = itemTexture(scene.item);
+                // The plugin's kStandsStillMs, and some. No pass meanwhile.
+                constexpr int kStill = 5500;
+                const auto passes = [&] {
+                    for (int pass = 0; pass < 5; ++pass) {
+                        scene.renderPass();
+                        pumpFor(20);
+                    }
+                };
+                pumpFor(kStill);
+                passes();
+                check(watch.destroyed() == imageCount - 1 && !watch.isDestroyed(drawn) && claimsFrameShown(scene.item) && itemTexture(scene.item) == drawn,
+                      "a picture that stands still keeps its import alone, and stays (" + std::to_string(watch.destroyed()) + " of " +
+                          std::to_string(imageCount - 1) + " freed)");
+                // Another watch: a freed texture's address may come again, which one watch would not tell apart.
+                TextureWatch again(&scene.window);
+                bool all = true;
+                for (size_t i = 0; i < 2 * imageCount; ++i) {
+                    all = all && drawNext(scene, stub, bus);
+                    again.watch(itemTexture(scene.item));
+                }
+                check(all && scene.lost() == 0, "every picture after the letting go is shown (" + std::to_string(scene.lost()) + " lost)");
+
+                const quint64 pictures = scene.pictures();
+                pumpFor(kStill);
+                stub.holdNextReply();
+                announce(bus, stub.nextGeneration());
+                if (!pumpUntil([&stub] { return stub.replyIsHeld(); }, 3000)) {
+                    wallpaperx::testing::harnessFailure("the item did not ask for the picture announced before the pass");
+                    return true;
+                }
+                passes();
+                if (again.destroyed() != imageCount - 1) {
+                    wallpaperx::testing::harnessFailure("the pass between the request and its answer freed " + std::to_string(again.destroyed()) +
+                                                        " import(s), so the order this is about was not staged");
+                    return true;
+                }
+                stub.sendHeldReply();
+                const bool shown = pumpUntil([&] {
+                    scene.renderPass();
+                    return scene.pictures() > pictures;
+                }, 3000);
+                check(shown && scene.lost() == 0, "a picture asked for before the pass that frees the imports is shown (" + std::to_string(scene.lost()) + " lost)");
+                return true;
+            }
+
+            case Phase::ShallowerRing: {
+                // GOAL: P4.764 -- while the picture moves, the imports of images the daemon no longer serves are freed, and every picture is shown,
+                //       also once it serves them again.
+                // WHY-THIS-SHAPE: three of five images served thirty times, as a ring made shallower; kPassedOver is twenty pictures.
+                // CONTROL: control_batch.sh 2027-01-01 (T90b), on the card, restored green: forgetUnusable() in backend/kde/wallpaperx_item.cpp passing none
+                //       over -> "FAIL: the imports of images the daemon no longer serves ... (0 of 2)".
+                TextureWatch watch(&scene.window);
+                if (!importWholeRing(scene, stub, bus, watch, imageCount)) return true;
+                constexpr size_t kLeft = 3;
+                bool all = true;
+                for (size_t i = 0; i < 30; ++i) {
+                    stub.serveNext(ring[i % kLeft]);
+                    all = all && drawNext(scene, stub, bus);
+                }
+                check(all && watch.destroyed() == imageCount - kLeft, "the imports of images the daemon no longer serves are freed while the picture moves (" +
+                                                                          std::to_string(watch.destroyed()) + " of " + std::to_string(imageCount - kLeft) + ")");
+                for (size_t i = 0; i < 2 * imageCount; ++i) {
+                    stub.serveNext(ring[i % imageCount]);
+                    all = all && drawNext(scene, stub, bus);
+                }
+                check(all && scene.lost() == 0, "every picture is shown, also of images that come back (" + std::to_string(scene.lost()) + " lost)");
+                return true;
+            }
+
             case Phase::Offscreen: {
                 // GOAL: S13.205 -- an item taken off the screen keeps no import: the node goes and
                 //       EVERY import with it, not only the one on the screen; and coming back imports
@@ -1856,8 +1944,9 @@ bool runPhase(const PhaseName& which) {
                 //       and nothing a later pass did can have emptied the list first.
                 // CONTROL: the `&& known.monitorId == m_monitorId` term deleted from
                 //       WallpaperXItem::importsToDeclare (backend/kde/wallpaperx_item.cpp) -> "FAIL: the
-                //       first fetch for another monitor names nothing of the old one (named 2)". Via
-                //       control_run.sh, 2026-10-04 on the NVIDIA entry. Reverted.
+                //       first fetch for another monitor names nothing of the old one", with discardHeldFrame()'s
+                //       `m_knownImports.clear()` deleted too: either alone holds this. control_batch.sh, 2027-01-01
+                //       (T90b), on the card, restored green.
                 if (!drawNext(scene, stub, bus) || !drawNext(scene, stub, bus)) {
                     check(false, "the item draws both images");
                     return true;
@@ -1945,8 +2034,9 @@ bool runPhase(const PhaseName& which) {
                 //       one's images, though the node still holds the one it is drawing.
                 // CONTROL: the `known.daemon == daemon.lifetime &&` term deleted from
                 //       WallpaperXItem::importsToDeclare (backend/kde/wallpaperx_item.cpp) -> "FAIL: the
-                //       first fetch to a new daemon names nothing of the old one's images (named 2)". Re-run
-                //       2026-10-05 via control_batch.sh on the NVIDIA entry. Reverted.
+                //       first fetch to a new daemon names nothing of the old one's images", with
+                //       discardHeldFrame()'s `m_knownImports.clear()` deleted too: either alone holds this.
+                //       control_batch.sh, 2027-01-01 (T90b), on the card, restored green.
                 const bool asked = pumpUntil(
                     [&] {
                         scene.renderPass();

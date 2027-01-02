@@ -377,6 +377,8 @@ bool done(const Answer& answer) { return answer.ran && answer.refused.empty(); }
 //       -> "FAIL: a screen alone in its scene is not made to join again by itself", or its failure passed on
 //       (alone-lost) -> "FAIL: a screen alone in its scene that cannot join another goes on ..."; new values not
 //       tried once some had failed (never-again) -> "FAIL: with memory back the screen gets the scene ...".
+//       2027-01-01 (T90d), software driver, the scenes counted and not their pictures, which they share: findOrBuildSceneSessionLocked()
+//       finding none to share -> "FAIL: two screens share one scene ... (3 held)"; taking one with other values -> "... (1 held)".
 void leaving(const Scenes& w) {
     const auto d = desk();
     const WallpaperProperties extra = {{"scene.extra", true}};
@@ -385,7 +387,7 @@ void leaving(const Scenes& w) {
     set(*d, 1, w.a());
     set(*d, 2, w.a(), extra);
     if (!drawn(*d, {0, 1, 2}, "P4.428")) return;
-    check(imagesOf(square(kA)) == 2, "two screens share one scene and the third has its own, before any leaves");
+    check(scenesHeld() == 2, "two screens share one scene and the third has its own, before any leaves (" + std::to_string(scenesHeld()) + " held)");
 
     std::atomic<int> tries{0};
     // From here on `screen` gets no view of its size in a scene that has none yet.
@@ -448,6 +450,7 @@ void leaving(const Scenes& w) {
 //       wallpaper by now goes on once shown"; nothing built again after the
 //       failure (not-built-again) -> "FAIL: the scenes given back are built again"; the setting committed though
 //       refused (setting-kept-smaller) -> "FAIL: a change that fails late leaves the setting and names the screen".
+//       2027-01-01 (T90d), software driver: no scene ever shared -> "FAIL: two scenes hold their pictures whole before the change".
 void smaller(const Scenes& w) {
     const auto d = desk();
     set(*d, 0, w.a());
@@ -457,7 +460,7 @@ void smaller(const Scenes& w) {
     if (!drawn(*d, {2}, "P4.426")) return;
     const auto whole = [] { return imagesOf(square(kA)) + imagesOf(square(kB)); };
     const auto halved = [] { return imagesOf(square(kA / 2)) + imagesOf(square(kB / 2)); };
-    check(whole() == 2 && halved() == 0, "two scenes hold their pictures whole before the change");
+    check(scenesHeld() == 2 && whole() == 2 && halved() == 0, "two scenes hold their pictures whole before the change");
     {
         const Gate gate([&](const VkImageCreateInfo& info) {
             return !(isSquare(info, kA / 2) || isSquare(info, kB / 2)) || whole() == 0;
@@ -498,12 +501,14 @@ void smaller(const Scenes& w) {
 // CONTROL: control_batch.sh, T50a, NVIDIA, each restored green, --phase prepared:
 //       backend/daemon/wallpaper_manager_scenes.cpp keepSceneViewsLocked() keeping only the views of screens drawn already
 //       (undrawn-dropped) -> "FAIL: with no memory left after the answer, screen 1 is drawn from what was prepared"
-//       and "FAIL: nothing the first frames need is left to be made after the answer".
+//       and "FAIL: nothing the first frames need is left to be made after the answer". 2027-01-01 (T90d), software driver:
+//       no scene ever shared -> "FAIL: two screens share one scene before its pictures are made smaller (2 held)".
 void prepared(const Scenes& w) {
     const auto d = desk();
     set(*d, 0, w.a());
     set(*d, 1, w.a());
     if (!drawn(*d, {0, 1}, "P4.429")) return;
+    check(scenesHeld() == 1, "two screens share one scene before its pictures are made smaller (" + std::to_string(scenesHeld()) + " held)");
     std::atomic<int> tries{0};
     std::size_t before[2] = {};
     const Gate released([](const VkImageCreateInfo&) { return true; });
@@ -535,7 +540,8 @@ void prepared(const Scenes& w) {
 //       pictures are refused, with the reason, ..." and "FAIL: every screen goes on after a refused change"; each
 //       old scene released as its new one is ready (old-freed-early) -> "FAIL: the old scenes are all held until the
 //       last new one is made"; the setting committed though refused (setting-kept-bigger) -> "FAIL: a refused change
-//       leaves the setting and every picture".
+//       leaves the setting and every picture". 2027-01-01 (T90d), software driver: no scene ever shared -> "FAIL: two scenes
+//       hold their pictures at half size before the change".
 void bigger(const Scenes& w) {
     const auto d = desk();
     if (!done(change(*d, kPerformance))) return check(false, "the resolution is set before any scene is on screen");
@@ -546,7 +552,7 @@ void bigger(const Scenes& w) {
     if (!drawn(*d, {2}, "P4.425")) return;
     const auto olds = [] { return imagesOf(square(kA / 2)) == 1 && imagesOf(square(kB / 2)) == 1; };
     const auto news = [] { return imagesOf(square(kA)) + imagesOf(square(kB)); };
-    check(olds() && news() == 0, "two scenes hold their pictures at half size before the change");
+    check(scenesHeld() == 2 && olds() && news() == 0, "two scenes hold their pictures at half size before the change");
     {
         std::atomic<int> tries{0};
         const Gate gate([&](const VkImageCreateInfo& info) {
@@ -633,7 +639,7 @@ void resolutions(const Scenes& w) {
 // WHY-THIS-SHAPE: no picture made during the call, as a scene given back and built again would end with the same
 //       images held as one never touched. High quality is chosen after automatic, as it is in force with nothing chosen.
 // CONTROL: control_batch.sh, T50a, NVIDIA, each restored green, --phase misfit, all in
-//       backend/daemon/wallpaper_manager_scenes.cpp scenesToChangeLocked(): no misfit refused (misfit-tried) -> "FAIL: nothing was
+//       backend/daemon/wallpaper_manager_scenes.cpp scenesToChangeLocked(): no misfit refused (misfit-tried, again 2027-01-01, T90d, software driver) -> "FAIL: nothing was
 //       given back for the refused resolution"; none refused while the wallpapers are stopped (misfit-stopped) ->
 //       "FAIL: a resolution a scene is known not to fit is refused while the wallpapers are stopped, ...". T50c:
 //       changeTexturesLocked() leaving high quality not set (quality-unset) -> "FAIL: the resolution is set before any scene
@@ -680,10 +686,11 @@ void misfit(const Scenes& w) {
 //       it is taken at once, nothing read or built; the scenes are drawn with it when the stop ends.
 // WHY-THIS-SHAPE: "at once" is no package read and no picture made by the time of the answer, not a time. The
 //       compressed picture is the same at every resolution, and its scene is on screen beside one that changes, so
-//       the change is known to have run.
+//       the change is known to have run. Scenes made are counted, as one built beside the old takes over its picture
+//       and makes none.
 // CONTROL: control_batch.sh, T50a, NVIDIA, each restored green, --phase unchanged, all in
-//       backend/daemon/wallpaper_manager_scenes.cpp: scenesToChangeLocked() listing every scene (all-rebuilt) -> "FAIL: the scene
-//       whose picture stays the same is not built again"; changeTexturesLocked() refusing while stopped
+//       backend/daemon/wallpaper_manager_scenes.cpp: scenesToChangeLocked() listing every scene (all-rebuilt, again 2027-01-01, T90d, software
+//       driver) -> "FAIL: the scene whose picture stays the same is not built again (2 scenes made)"; changeTexturesLocked() refusing while stopped
 //       (stopped-refused, again 2026-12-26, T82c, Lavapipe) -> "FAIL: a change while the wallpapers are stopped is taken"; building then, with the
 //       item opened in place (stopped-reads) -> "FAIL: a change while the wallpapers are stopped reads and builds
 //       nothing". Building then alone is not red: the first break gives the build up before it reads.
@@ -693,15 +700,16 @@ void unchanged(const Scenes& w) {
     set(*d, 0, w.a());
     set(*d, 1, w.plain());
     if (!drawn(*d, {0, 1}, "P4.427")) return;
-    std::atomic<int> same{0}, made{0};
+    std::atomic<int> made{0};
     const Gate gate([&](const VkImageCreateInfo& info) {
-        if (isSquare(info, kCompressed)) same.fetch_add(1);
         if (isSquare(info, kA) || isSquare(info, kA / 2)) made.fetch_add(1);
         return true;
     });
+    const int scenes = g_scenesMade;
     check(done(change(*d, kPerformance)) && made == 1, "the scene with other pictures is built again");
     check(goesOn(*d, 0) && goesOn(*d, 1), "both screens go on after the change");
-    check(same == 0 && imagesOf(square(kCompressed)) == 1, "the scene whose picture stays the same is not built again");
+    check(g_scenesMade - scenes == 1 && imagesOf(square(kCompressed)) == 1,
+          "the scene whose picture stays the same is not built again (" + std::to_string(g_scenesMade - scenes) + " scenes made)");
 
     d->fullscreen(kScreens[0], true);
     if (!d->awaitStopped(true) || !waitFor(10s, [] { return imagesOf(square(kA / 2)) == 0; })) {

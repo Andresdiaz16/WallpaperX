@@ -141,7 +141,7 @@ std::expected<Package, std::string> Package::open(UniqueFd fd)
         head += *more;
         TableRead table = parseTable(head, fileSize);
         if (!table.refusal.empty()) return refuse(table.refusal);
-        if (!table.needMore) return Package(std::move(fd), std::move(table.version), std::move(table.entries));
+        if (!table.needMore) return Package(std::move(fd), fileIdentityFrom(st), std::move(table.version), std::move(table.entries));
         if (length == fileSize) return refuse("ends inside its table of contents.");
     }
     return refuse(std::format("has a table of contents larger than {} MiB.", kMaxPackageTableBytes >> 20));
@@ -151,7 +151,7 @@ Package Package::duplicate() const
 {
     UniqueFd fd(::fcntl(m_fd.get(), F_DUPFD_CLOEXEC, 0));
     if (!fd) throw ResourceExhausted(std::format("The package could not be opened again: {}.", resourceShortageReason(errno)));
-    return Package(std::move(fd), m_version, m_entries);
+    return Package(std::move(fd), m_identity, m_version, m_entries);
 }
 
 const Package::Entry* Package::find(std::string_view name) const

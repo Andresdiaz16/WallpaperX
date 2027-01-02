@@ -387,6 +387,8 @@ struct WallpaperManager::SceneOnScreen {
 struct WallpaperManager::SceneState {
     // Made at the first scene and kept. Its process is not: that ends after a short time without work.
     std::optional<we::ShaderCompiler> compiler;
+    // What every scene built holds with the others; made at the first.
+    std::shared_ptr<we::SceneSharing> sharing;
     // By a number of their own, as video sessions are.
     std::map<uint64_t, SceneSession> sessions;
     uint64_t lastSessionId = 0;

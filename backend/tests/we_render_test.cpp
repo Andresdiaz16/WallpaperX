@@ -6198,7 +6198,10 @@ std::string bigLayer(const std::string& effects)
 //       shown after a zoom of 2 ..."; `>=` a doubling -> "FAIL: ... zoom of 1.65 ..."; shrinks of more
 //       than two doublings skipped -> "FAIL: ... zoom of 4 ..."; g_TextureReductionScale 0, or the
 //       canvas slot's resolution() giving the made size or the screen's -> "FAIL: ... told the layer's own size";
-//       remake() not calling writeSets() -> "FAIL: the effect draws the same after ...". Re-run T64a on the
+//       remake() writing the new sets before the canvases are exchanged, so that they name the old ones ->
+//       "FAIL: the effect draws the same after ..." and both lines of the first frame, in software and on the
+//       card (T90c); remake() not calling writeSets() -> the same on the card only: the software driver ends
+//       the process with signal 11 on sets never written, before any line. Re-run T64a on the
 //       exact-size scales, each red with its line and restored green: kGrowHeadroom 0; keep()'s shrink at
 //       `>=` twice the need, at more than four times it, and to any need it was not made for. keep() never
 //       shrinking is NOT a control for "Cover shown after a zoom of 2": Cover itself then stays unshrunk.
@@ -6778,6 +6781,130 @@ void exactFit()
     const auto moved = renderer.unfittedSince();
     check(first && same && *same == *first, "keeping the same ask again leaves when the size last changed");
     check(first && moved && *moved > *first, "a new ask restarts the wait before the canvases are fitted");
+}
+
+// Two scenes that share their canvases' memory, as the daemon's do, and each alone.
+struct SharedStep {
+    double seconds;
+    double zoom;
+};
+struct SharedScene {
+    std::optional<SceneFiles> files;
+    std::optional<SceneRenderer> renderer;
+    const OffscreenTarget* target = nullptr;
+    int slot;
+
+    SharedScene(const std::string& scene, const Files& extra, int slot, std::shared_ptr<wallpaperx::we::SceneSharing> sharing) : slot(slot)
+    {
+        Gpu* g = gpu();
+        const auto read = fixtureScene(files, scene, extra, kComposeAssets);
+        if (!read) return;
+        wallpaperx::we::SceneMemory memory{kLiveLimit, wallpaperx::TextureResolution::Automatic};
+        memory.sharing = std::move(sharing);
+        renderer.emplace(g->device, *read, *files, *g->compiler, std::span<const Setting>{}, SceneRenderer::FirstTarget{200, 100, Placement{}, {{200, 100}}},
+                         wallpaperx::GiveWay::inPlace(), memory);
+        target = &g->targets.create(slot, 200, 100);
+    }
+    ~SharedScene()
+    {
+        renderer.reset();
+        if (target != nullptr) gpu()->targets.destroy(slot);
+    }
+    // Submitted and not waited for.
+    void draw(const SharedStep& step)
+    {
+        const Placement placement = step.zoom == 1 ? Placement{} : Placement{PositionMode::Free, step.zoom, 0, 0};
+        renderer->place(placement);
+        renderer->setTime(step.seconds);
+        renderer->prepare(200, 100, CanvasShortfall::Throw);
+        gpu()->targets.render(*renderer, *target);
+        const SceneRenderer::View view = renderer->viewFor(200, 100, placement);
+        renderer->keep(std::span(&view, 1));
+    }
+    Frame read() { return {200, 100, wallpaperx::testing::reclaimAndReadback(gpu()->device, gpu()->targets, *target)}; }
+};
+
+// GOAL (P4.761): two scenes with effects drawn in turns on shared canvas memory each look as they do alone, also while one grows,
+//       shrinks, is closed and comes again.
+// WHY-THIS-SHAPE: the whole frame against the scene drawn alone. Both have an effect that adds to a target begun empty, which a leftover would
+//       make brighter; a scene whose every canvas is drawn over would hide it. The kept target must go on counting through the moves. The
+//       growing scene's canvases pass 16 MB, under which no block is left for a smaller one. Neither frame is waited for before the other.
+// CONTROL: control_batch.sh 2027-01-01 (T90b), we_render_lavapipe, --phase sharedCanvases, each alone, restored green;
+//       backend/daemon/we_render/scene_renderer.cpp: canvasPass() loading what shared memory holds -> "FAIL: a steady scene that shares its canvases' memory
+//       looks as it does alone ..."; remake() making kept canvases anew in a move -> the same as one grows; moveCanvases() doing nothing ->
+//       "FAIL: the steady scene's canvases follow ...".
+//       Not seen red: record() without the barrier between the two scenes' use of the memory, on neither the card nor software.
+// COVERAGE-ASSERT: the frames compared and the moves are counted.
+void sharedCanvases()
+{
+    Gpu* g = gpu();
+    if (g == nullptr) return;
+    // As "trail", but onto a target that is not kept: each frame adds its fifth to an empty one.
+    const Files files = joined({trailFiles(), effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}}),
+                                {{"effects/once/effect.json",
+                                  R"({"passes": [{"material": "materials/effects/addfifth.json", "target": "_rt_Once"},
+                                                 {"material": "materials/effects/showalpha.json", "bind": [{"name": "_rt_Once", "index": 0}]}],
+                                      "fbos": [{"name": "_rt_Once"}]})"}}});
+    constexpr const char* kOnce = R"({"file": "effects/once/effect.json"})";
+    constexpr const char* kTrail = R"({"file": "effects/trail/effect.json"})";
+    // Its first layer covers 320 x 160 pixels, and its own 3200 x 1600 at a zoom of 10: canvases of 41 MB.
+    const std::string changing = sceneJson(std::format(R"({{"id": 1, "image": "models/quadrants.json", "origin": "50 25 0", "size": "3200 1600",
+                                                            "scale": "0.05 0.05 1", "effects": [{}]}}, )", kInvertEffect) +
+                                           effectLayer(kOnce, 2, "25 12 0", "40 20") + ", " + effectLayer(kTrail, 3, "75 38 0", "40 20"));
+    const std::string steady = sceneJson(effectLayer(kOnce, 1, "50 25 0", "60 30") + ", " + effectLayer(kTrail, 2, "20 10 0", "30 16") + ", " +
+                                         effectLayer(kInvertEffect, 3, "80 10 0", "30 16"));
+    const std::vector<SharedStep> changes = {{0, 1}, {1, 1}, {2, 10}, {3, 10}, {4, 1}, {5, 1}};
+    const std::size_t rounds = 11, closed = changes.size(), again = 8;
+
+    const auto alone = [&](const std::string& scene, const std::vector<SharedStep>& steps) {
+        std::vector<Frame> frames;
+        SharedScene one(scene, files, 1, nullptr);
+        if (!one.renderer) return frames;
+        for (const SharedStep& step : steps) {
+            one.draw(step);
+            frames.push_back(one.read());
+        }
+        return frames;
+    };
+    std::vector<SharedStep> steadily;
+    for (std::size_t i = 0; i < rounds; ++i) steadily.push_back({double(i), 1});
+    const std::vector<Frame> changingAlone = alone(changing, changes), steadyAlone = alone(steady, steadily);
+    if (changingAlone.size() != changes.size() || steadyAlone.size() != rounds) return;
+    checkPixel(steadyAlone[3], 100, 50, {51, 51, 51, 255}, "a target begun empty holds one fifth in every frame of a scene alone");
+
+    const auto sharing = std::make_shared<wallpaperx::we::SceneSharing>(g->device.memory());
+    int moves = 0, compared = 0;
+    const auto same = [&](const Frame& got, const Frame& want, const char* which, std::size_t round) {
+        int differing = 0;
+        for (std::uint32_t y = 0; y < want.height; ++y) {
+            for (std::uint32_t x = 0; x < want.width; ++x) differing += !near(got.at(x, y), want.at(x, y), 1);
+        }
+        ++compared;
+        const std::string when = round < 2 ? "at one size" : round < 4 ? "as one grows" : round < closed ? "as one shrinks" : round < again ? "once one is closed" : "as one comes again";
+        check(differing == 0, std::format("{} scene that shares its canvases' memory looks as it does alone {}", which, when).c_str());
+        if (differing != 0) std::fprintf(stderr, "  round %zu: %d of 20000 pixels differ\n", round, differing);
+    };
+    {
+        std::optional<SharedScene> first(std::in_place, changing, files, 1, sharing);
+        SharedScene second(steady, files, 2, sharing);
+        for (std::size_t round = 0; round < rounds && second.renderer; ++round) {
+            if (round == closed) first.reset();
+            if (round == again) first.emplace(changing, files, 1, sharing);
+            if (first && !first->renderer) return;
+            const std::size_t step = round < closed ? round : round - again;
+            // Each after the other in turn, and neither waited for before the next is handed over.
+            if (round % 2 != 0) second.draw(steadily[round]);
+            if (first) first->draw(changes[step]);
+            if (round % 2 == 0) second.draw(steadily[round]);
+            if (first) same(first->read(), changingAlone[step], "a changing", round);
+            same(second.read(), steadyAlone[round], "a steady", round);
+            if (first) moves += first->renderer->moveCanvases();
+            moves += second.renderer->moveCanvases();
+        }
+    }
+    std::printf("we_render_test: sharedCanvases: %d frames compared, canvases moved %d times\n", compared, moves);
+    checkCount(compared, int(rounds + closed + rounds - again), "every frame of both scenes is compared with the one drawn alone");
+    check(moves >= 3, "the steady scene's canvases follow the changing one's as it grows, shrinks and closes");
 }
 
 // The texture memory the noise scene takes, read from a build with room to spare.
@@ -8159,7 +8286,7 @@ void runningPastLimit()
     const auto settings = [](const char* words, double size) {
         return std::array{setting("words", Setting::Type::TextInput, std::string(words)), setting("size", Setting::Type::Slider, size)};
     };
-    constexpr wallpaperx::we::SceneMemory kMemory{24ull << 20, wallpaperx::TextureResolution::Automatic};
+    const wallpaperx::we::SceneMemory kMemory{24ull << 20, wallpaperx::TextureResolution::Automatic};
     {
         const auto start = settings("A", 1);
         auto made = live(scene, files, start, kTextAssets, std::nullopt, 200, 100, kMemory);
@@ -13300,13 +13427,15 @@ void gpuCost()
     //       canvasExtent() making every canvas at its layer's own size -> 41 scenes draw more, one by 529%;
     //       canvasExtent() one pixel wider -> 53 scenes; an effect's pass recorded twice -> 53 scenes;
     //       drawn() without its "node is shown" line -> 4 scenes, each naming the added draws; the glow's
-    //       copyFrame() called twice -> 8 scenes' copies. Each "FAIL: no scene takes more passes, ...".
+    //       copyFrame() called twice -> 8 scenes' copies. Each "FAIL: no scene takes more passes, ...". The first
+    //       re-run T90c, of 78 scenes: 45 draw more.
     check(drawsMore == 0, "no scene takes more passes, draws, copies or pixels than in the baseline");
     // CONTROL: (as above)
     //       backend/daemon/we_render/scene_renderer.cpp canvasExtent() as above -> 38 scenes hold more for
     //       canvases; createImage() making each texture twice as wide -> all 70 hold more for pictures;
     //       (T46a) backend/daemon/we_compat/texture_plan.h sceneMemoryLimit() an eighth, up to 1536 MiB, in place of a
-    //       sixteenth, up to 768 -> one scene. Each "FAIL: no scene holds more GPU memory ...".
+    //       sixteenth, up to 768 -> one scene. Each "FAIL: no scene holds more GPU memory ...". The first two
+    //       re-run T90c, of 78 scenes: 41 hold more for canvases, and all 78 more for pictures.
     check(holdsMore == 0, "no scene holds more GPU memory than in the baseline");
     // GOAL: a scene that stops drawing cannot leave the comparison unseen, while one the Workshop updated
     //       or the user removed or added is named and fails nothing.
@@ -13610,7 +13739,7 @@ int main(int argc, char** argv)
         {"effectFailure", effectFailure}, {"effectCanvases", effectCanvases}, {"keptCanvas", keptCanvas},
         {"canvasFootprint", canvasFootprint}, {"screenTexel", screenTexel}, {"keptCanvasResize", keptCanvasResize}, {"deferredFree", deferredFree}, {"offScreenFirst", offScreenFirst},
         {"effectConditions", effectConditions}, {"zoomDrag", zoomDrag}, {"exactFit", exactFit}, {"fitShortOfRoom", fitShortOfRoom},
-        {"fitOutOfMemory", fitOutOfMemory}, {"sceneGlow", sceneGlow},
+        {"fitOutOfMemory", fitOutOfMemory}, {"sharedCanvases", sharedCanvases}, {"sceneGlow", sceneGlow},
         {"textLayer", textLayer}, {"textStyled", textStyled}, {"textLooksFollow", textLooksFollow}, {"textThinStrokes", textThinStrokes}, {"textEdges", textEdges}, {"textBoxOff", textBoxOff}, {"textTrail", textTrail}, {"textShare", textShare}, {"textEffects", textEffects}, {"textSubstitutes", textSubstitutes}, {"textBackground", textBackground},
         {"textKeptCanvas", textKeptCanvas}, {"textRoom", textRoom}, {"textGivesBack", textGivesBack}, {"textFollowsSettings", textFollowsSettings}, {"textOffScreen", textOffScreen}, {"hdrGlow", hdrGlow},
         {"otherPicture", otherPicture}, {"otherOverFrame", otherOverFrame}, {"otherUnread", otherUnread}, {"otherAtRest", otherAtRest}, {"otherShort", otherShort}, {"otherMissing", otherMissing}, {"otherText", otherText}, {"otherUnlaid", otherUnlaid},

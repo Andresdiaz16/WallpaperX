@@ -314,6 +314,8 @@ private:
     static void releaseFrameReply(int monitorId, const QDBusMessage& call, quint64 daemon);
     // Whether the generation marks were invalidated since m_generationEpoch read `epoch`. GUI thread.
     bool marksMovedSince(quint64 epoch);
+    // Asks the next pass for it (NodeRequest), unless one already has more to do.
+    void forgetStaleImports();
     // Records the hand-over a reply made for `monitorId` in the lifetime `daemon`: an unheld claim
     // for a reply that granted none. Every reply goes through this, in arrival order.
     static BufferClaims::Claim takeGranted(int monitorId, const QDBusMessage& call, quint64 daemon);
@@ -583,6 +585,8 @@ private:
     // cannot compound into a growing number of timers; stopped by abandonNoImageRun(), so one armed
     // before cannot set the first wait after. GUI thread only.
     QTimer m_noImageRetryTimer;
+    // Started again by each picture taken, so it fires once after the last. GUI thread only.
+    QTimer m_standsStillTimer;
     // The refusals of each kind in the current run, which double the wait after the next one. Kept
     // apart because their causes are unrelated: a busy image ring, and this process holding too many
     // descriptors. A run ends in endRefusalRuns(), abandonNoImageRun() or abandonRefusals(). GUI
@@ -615,8 +619,9 @@ private:
     //
     //   ForgetStaleImports  the marks these imports were fetched against stopped meaning anything
     //                       -- a daemon replaced, a monitor changed -- and no reply asked before
-    //                       that is still to come, so none of them can be handed over again. Acted
-    //                       on after the pass's picture, which may be that last reply's. The
+    //                       that is still to come, so none of them can be handed over again. Or the
+    //                       picture stands still, and each would keep an image the daemon may have
+    //                       let go of since. Acted on after the pass's picture, which may be that last reply's. The
     //                       picture on the screen stays: it is still a picture, and blanking the
     //                       desktop until a replacement daemon produces one costs more than the
     //                       memory does.

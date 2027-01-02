@@ -2462,7 +2462,7 @@ void blackLedPreviews(const QString& scratchPath) {
         }
     }
 
-    // GOAL: P4.479 -- a tile's still (PreviewImageProvider::requestImage, app/library/preview_image_provider.cpp,
+    // GOAL: P4.479 -- a tile's still (previewStill(), app/library/preview_image_provider.cpp,
     //       at a tile's smaller size) is the picture of an animation that starts black, clear or black with a
     //       mark -- the first frame of its fade near the brightest -- and is the first frame of one that starts
     //       with a dark picture, or is black throughout; a still picture is itself.
@@ -2470,15 +2470,14 @@ void blackLedPreviews(const QString& scratchPath) {
     //       the start the still remembered, as in the app. The fade has a dark frame before its bright one, so a
     //       still taken at the first frame that is not black is told from the right one.
     // CONTROL: control_batch.sh, app_library_view, re-run 2026-12-22, each alone, restored. app/library/preview_image_provider.cpp:
-    //       requestImage()'s `if (reader.supportsAnimation())` made false -> "FAIL: P4.479: the still of "black with a mark, then a fade
+    //       previewStill()'s `if (reader.supportsAnimation())` made false -> "FAIL: P4.479: the still of "black with a mark, then a fade
     //       in" shows black, not bright grey". shared/preview_start.h, whose rule the daemon's still for Plasma's settings follows too:
     //       lookOf()'s lit mask 0x00E0E0E0 made 0x00C0C0C0 -> "FAIL: P4.479: the still of "a dark picture first" shows yellow, not dark
     //       grey"; startOfAnimation() keeping the frames of a fade darker than kNearBrightest -> "... "black with a mark, then a fade in"
     //       shows dark grey, not bright grey". The still picture's row has no break of its own: no change here alters it.
-    PreviewImageProvider provider;
     for (qsizetype i = 0; i < qsizetype(fixtures.size()); ++i) {
         QSize size;
-        const QImage still = provider.requestImage(ids[i], &size, QSize(8, 8));
+        const QImage still = previewStill(ids[i], QSize(8, 8), &size);
         const QRgb shown = still.isNull() ? kNothing : still.pixel(still.width() / 2, still.height() / 2);
         expect(!still.isNull() && sameColour(shown, fixtures[i].still),
                QStringLiteral("P4.479: the still of \"%1\" shows %2, not %3")
@@ -2574,6 +2573,84 @@ QRectF sceneBox(const QQuickItem* item) {
 
 QString boxText(const QRectF& r) {
     return QStringLiteral("(%1,%2 %3x%4)").arg(r.x()).arg(r.y()).arg(r.width()).arg(r.height());
+}
+
+// GOAL: P4.760 -- the same preview is right in a second window, made after the first texture is gone, its clear parts too.
+// WHY-THIS-SHAPE: app/library/preview_image_provider.cpp gives its picture away with the first texture and makes the later
+//       ones from a compressed copy. Drawn in software, all windows share one texture while any is open, so two side by side
+//       would grade the first alone: this runs with no other window, and the first one goes before the second comes, while an
+//       Image in no window keeps the one answer QML had from the provider. An opaque preview's copy is a JPEG; through the
+//       clear half of the other one the window's own colour must show.
+// CONTROL: control_batch.sh 2027-01-01 (T90a), --phase previewAgain, each alone, restored green;
+//       app/library/preview_image_provider.cpp: PreviewTexture::picture() without reading its copy -> "FAIL: P4.760: the preview
+//       opaque shows black and black in a second window, not red and blue"; compressed() making every copy a JPEG -> "FAIL:
+//       P4.760: the preview with a clear half shows green and black in a second window".
+void previewAgain(const QString& scratchPath) {
+    constexpr const char* goals = "P4.760 (a preview shown again)";
+    constexpr int kSide = 64;
+    struct Kind {
+        const char* name;
+        QRgb left, right;
+    };
+    const Kind kinds[] = {{"opaque", kGifColours[kRed].rgb, kGifColours[kBlue].rgb},
+                          {"with a clear half", kGifColours[kGreen].rgb, qRgba(0, 0, 0, 0)}};
+    QQmlEngine engine;
+    engine.addImageProvider(QString::fromLatin1(kPreviewProviderId), new PreviewImageProvider);
+    for (const Kind& kind : kinds) {
+        QImage picture(kSide, kSide, QImage::Format_ARGB32);
+        for (int y = 0; y < kSide; ++y) {
+            for (int x = 0; x < kSide; ++x) picture.setPixel(x, y, x < kSide / 2 ? kind.left : kind.right);
+        }
+        QByteArray png;
+        QBuffer buffer(&png);
+        const QString folder = scratchPath + QStringLiteral("/again-") + QString::number(&kind - kinds);
+        const QString entry = QStringLiteral("preview.png");
+        const bool written = buffer.open(QIODevice::WriteOnly) && picture.save(&buffer, "PNG") && writeFolder(folder, {{entry, png}}).isEmpty();
+        const auto stamp = stampOf(folder + u'/' + entry);
+        if (!written || !stamp) return harnessFailure(std::string(goals) + ": the preview could not be written");
+
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\nImage {}", QUrl());
+        const QUrl source(QStringLiteral("image://%1/").arg(QString::fromLatin1(kPreviewProviderId)) + previewImageId(folder, entry, *stamp));
+        const QVariantMap given{{QStringLiteral("source"), source}};
+        const std::unique_ptr<QObject> keeper(component.createWithInitialProperties(given));
+        // In a window of its own, gone again after; the middle of each half is compared.
+        // `at` differs between the windows: one that draws nothing is grabbed with the pixels of the one before in it.
+        const auto show = [&](const char* where, int at) {
+            auto window = std::make_unique<QQuickWindow>();
+            window->resize(at + kSide, at + kSide);
+            window->setColor(QColor::fromRgb(kNothing));
+            auto* image = qobject_cast<QQuickItem*>(component.createWithInitialProperties(given));
+            if (image == nullptr) {
+                harnessFailure(std::string(goals) + ": the Image could not be made");
+                return;
+            }
+            image->setParent(window.get());
+            image->setParentItem(window->contentItem());
+            image->setPosition(QPointF(at, at));
+            window->show();
+            if (!QTest::qWaitForWindowExposed(window.get())) {
+                notVerified(goals, "a window was never exposed");
+                return;
+            }
+            const bool ready = waitUntil([&] { return image->property("status").toInt() == 1; }, kWaitMs);
+            const QImage grab = window->grabWindow();
+            if (!ready || grab.size() != window->size()) {
+                expect(false, QStringLiteral("P4.760: the preview %1 was not loaded in %2").arg(QLatin1String(kind.name), QLatin1String(where)));
+                return;
+            }
+            const QRgb left = grab.pixel(at + kSide / 4, at + kSide / 2), right = grab.pixel(at + kSide * 3 / 4, at + kSide / 2);
+            const QRgb behind = qAlpha(kind.right) == 0 ? kNothing : kind.right;
+            std::printf("library_view: the preview %s in %s: %s and %s\n", kind.name, where, qUtf8Printable(colourName(left)),
+                        qUtf8Printable(colourName(right)));
+            expect(sameColour(left, kind.left) && sameColour(right, behind),
+                   QStringLiteral("P4.760: the preview %1 shows %2 and %3 in %4, not %5 and %6")
+                       .arg(QLatin1String(kind.name), colourName(left), colourName(right), QLatin1String(where), colourName(kind.left),
+                            colourName(behind)));
+        };
+        show("the first window", 0);
+        show("a second window", 2 * kSide);
+    }
 }
 
 // P4.250: the panel's moving preview, a GIF of six colours, 150 ms each, read off the window.
@@ -3712,6 +3789,7 @@ int main(int argc, char* argv[]) {
             runPhase("panelOnScreens", [&] { panelOnScreens(engine, window, scratch.path()); });
         }
     }
+    runPhase("previewAgain", [&] { previewAgain(scratch.path()); });
     importer.reset();
     library.reset();
     // No import may still be writing into the scratch folder when it is removed.

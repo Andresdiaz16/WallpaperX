@@ -17,6 +17,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include <QBuffer>
 #include <QFile>
 #include <QImageReader>
 #include <QTransform>
@@ -575,6 +576,14 @@ const MediaFormat* mediaFormatOf(QByteArrayView fileName)
 std::expected<MediaRead, QString> readMedia(int fd, const MediaFormat& format, const std::atomic<bool>& cancelled)
 {
     return format.isVideo() ? readVideo(fd, format, cancelled) : readPicture(fd, format, cancelled);
+}
+
+QByteArray encoded(const QImage& picture, const char* format, int quality)
+{
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    return picture.save(&buffer, format, quality) ? bytes : QByteArray();
 }
 
 } // namespace wallpaperx

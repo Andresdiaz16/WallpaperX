@@ -6,6 +6,7 @@
 // untrusted: its table is checked against the file's real size before anything is kept, and entries
 // are read from the file on demand, never the whole package at once.
 
+#include "daemon/file_identity.h"
 #include "package_name.h"
 #include "unique_fd.h"
 
@@ -47,6 +48,8 @@ public:
     const Entry* find(std::string_view name) const;
     // The package's file, which an entry's offset counts in.
     int descriptor() const { return m_fd.get(); }
+    // The file as it was before open() read any of it.
+    const FileIdentity& identity() const { return m_identity; }
     // The same package in a descriptor of its own. Throws ResourceExhausted when there is none to have.
     Package duplicate() const;
 
@@ -55,12 +58,13 @@ public:
     std::expected<std::string, std::string> read(std::string_view name, std::size_t limit) const;
 
 private:
-    Package(UniqueFd fd, std::string version, std::vector<Entry> entries)
-        : m_fd(std::move(fd)), m_version(std::move(version)), m_entries(std::move(entries))
+    Package(UniqueFd fd, const FileIdentity& identity, std::string version, std::vector<Entry> entries)
+        : m_fd(std::move(fd)), m_identity(identity), m_version(std::move(version)), m_entries(std::move(entries))
     {
     }
 
     UniqueFd m_fd;
+    FileIdentity m_identity;
     std::string m_version;
     std::vector<Entry> m_entries;
 };

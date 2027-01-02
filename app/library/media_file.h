@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <QByteArray>
 #include <QByteArrayView>
 #include <QImage>
 #include <QString>
@@ -43,5 +44,8 @@ QString importStopped();
 // The error is a sentence for the user, also when `cancelled` stopped it. Opens no other file. Blocks; for a worker
 // thread. Leaves the descriptor's offset anywhere.
 std::expected<MediaRead, QString> readMedia(int fd, const MediaFormat& format, const std::atomic<bool>& cancelled);
+
+// `picture` as a file of `format`, as QImage::save() names it. Empty when it cannot be made.
+QByteArray encoded(const QImage& picture, const char* format, int quality);
 
 } // namespace wallpaperx

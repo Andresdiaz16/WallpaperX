@@ -250,13 +250,13 @@ SceneItem openSceneItem(const std::string& folder) {
     if (!packageName) refuse("project.json does not name the scene's file as a .json file in its package", projectFile);
     const std::string packageFile = inFolder(folder, *packageName);
     UniqueFd packageFd = openItemFile(packageFile);
-    const FileIdentity packageIdentity = identityOf(packageFd.get(), packageFile);
     const std::filesystem::path realPackage = realPathOf(packageFd.get(), packageFile);
     auto package = we::Package::open(std::move(packageFd));
     if (!package) refuse(package.error(), packageFile);
     UniqueFd assets = openAssets(realPackage, folder);
 
-    return SceneItem{{read.identity, packageIdentity}, holdingValues(std::move(read.project.settings)), sceneFile,
+    const SceneItemFiles opened{read.identity, package->identity()};
+    return SceneItem{opened, holdingValues(std::move(read.project.settings)), sceneFile,
                      we::SceneFiles(std::move(*package), std::move(assets)), std::move(read.project.unmet)};
 }
 

@@ -9,6 +9,7 @@
 #include "../third_party/vk_mem_alloc.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -25,6 +26,9 @@ void Memory::init(VkInstance instance, VkPhysicalDevice physicalDevice, VkDevice
         info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
     }
 
+    // What is taken of the card at a time for all that gets no memory of its own. Of these one is kept while empty, and the usual
+    // size is 256 MiB.
+    info.preferredLargeHeapBlockSize = 32ull << 20;
     if (const VkResult r = vmaCreateAllocator(&info, &m_allocator); r != VK_SUCCESS) {
         throwVkFailure("Memory: vmaCreateAllocator", r);
     }
@@ -398,10 +402,12 @@ AllocatedMemory Memory::allocateMemory(const VkMemoryRequirements& requirements,
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     AllocatedMemory result;
-    if (const VkResult r = vmaAllocateMemory(m_allocator, &requirements, &allocInfo, &result.allocation, nullptr);
+    VmaAllocationInfo made{};
+    if (const VkResult r = vmaAllocateMemory(m_allocator, &requirements, &allocInfo, &result.allocation, &made);
         r != VK_SUCCESS) {
         throwVkFailure(std::string("Memory: vmaAllocateMemory for ") + (debugName ? debugName : "(unnamed memory)"), r);
     }
+    result.type = made.memoryType;
     m_liveAllocations[result.allocation] = debugName ? debugName : "(unnamed memory)";
     return result;
 }
@@ -417,8 +423,16 @@ void Memory::freeMemory(AllocatedMemory& memory) {
     if (memory.allocation != nullptr) {
         m_liveAllocations.erase(memory.allocation);
         vmaFreeMemory(m_allocator, memory.allocation);
-        memory.allocation = nullptr;
+        memory = {};
     }
+}
+
+VkDeviceSize Memory::held() const {
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> heaps{};
+    vmaGetHeapBudgets(m_allocator, heaps.data());
+    VkDeviceSize bytes = 0;
+    for (const VmaBudget& heap : heaps) bytes += heap.statistics.allocationBytes;
+    return bytes;
 }
 
 void Memory::requireLiveAllocation(VmaAllocation allocation, const char* context) const {

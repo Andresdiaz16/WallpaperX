@@ -8,7 +8,6 @@
 #include "wallpaper_engine.h"
 #include "we_project.h"
 
-#include <QBuffer>
 #include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDir>
@@ -755,14 +754,6 @@ std::expected<QByteArray, ImportResult> hashOf(const SourceFile& source, int out
         return std::unexpected(std::move(*problem));
     }
     return hash.result();
-}
-
-QByteArray encoded(const QImage& picture, const char* format, int quality)
-{
-    QByteArray bytes;
-    QBuffer buffer(&bytes);
-    buffer.open(QIODevice::WriteOnly);
-    return picture.save(&buffer, format, quality) ? bytes : QByteArray();
 }
 
 // A title for the wallpaper made of the file `path`: its name without the ending, on one line.

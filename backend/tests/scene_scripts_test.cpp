@@ -510,11 +510,14 @@ export function applyUserProperties(changed) {
 
 // GOAL (P4.462): where a script reads the screen's size, screens of different size each get what it gives for theirs; where none
 //       does, they share one scene.
-// WHY-THIS-SHAPE: one screen is upright, the other not, and the script's colour says which. Sharing is the one picture held
-//       of a size nothing else has: the pictures on screen are alike either way.
+// WHY-THIS-SHAPE: one screen is upright, the other not, and the script's colour says which. Sharing is told by the scenes
+//       held: the pictures on screen are alike either way, and two scenes hold their package's picture once. The same count
+//       is seen to be two once the script reads the size.
 // CONTROL: control_batch.sh 2026-12-16 (T55a), NVIDIA, each alone, restored green, --phase sizes,
 //       backend/daemon/scene_sessions.h suits(): always true (z_same) -> "FAIL: two screens of different size each show what
 //       a script gives for theirs"; not asking whether a script read the size (z_apart) -> "FAIL: they share one scene".
+//       2027-01-01 (T90d), software driver: z_same -> also "FAIL: they have a scene each ... (1 are held)"; findOrBuildSceneSessionLocked()
+//       in backend/daemon/wallpaper_manager_scenes.cpp finding none to share -> "FAIL: they share one scene (2 are held)".
 void sizes(const Scenes& w) {
     const auto scene = [&](const char* id, const std::string& script) {
         return w.write(id, R"({"id": 1, "image": "models/large.json", "origin": "50 25 0", "size": "100 50", "color": )" + scripted(script, R"("1 1 1")") + "}");
@@ -534,13 +537,13 @@ export function update() { return engine.screenResolution.y > engine.screenResol
         if (!so) std::fprintf(stderr, "  the wide screen is %s, the upright one %s\n", colourOf(centre(0)).c_str(), colourOf(centre(1)).c_str());
         return so;
     };
-    const auto held = [] { return imagesOf({kPictureSide, kPictureSide}); };
     if (!begins(*d, 0, reads_not, "P4.462") || !begins(*d, 1, reads_not, "P4.462")) return;
     check(both(kBlue, kBlue), "two screens show a scene whose script does not read the size");
-    check(held() == 1, "they share one scene (" + std::to_string(held()) + " are held)");
+    check(scenesHeld() == 1, "they share one scene (" + std::to_string(scenesHeld()) + " are held)");
     set(*d, 0, reads);
     set(*d, 1, reads);
     check(both(kRed, kGreen), "two screens of different size each show what a script gives for theirs");
+    check(waitFor(5s, [] { return scenesHeld() == 2; }), "they have a scene each once its script reads the size (" + std::to_string(scenesHeld()) + " are held)");
 }
 
 // GOAL (P4.463): an endless, a slow or a memory-eating script is stopped; the scene's other scripts and the other screen go on,
@@ -2138,19 +2141,23 @@ void main() {
 //       scene that ignores the pointer, on two screens, is built once and shared, and one whose scripts read the cursor gets
 //       one copy for each screen and is never built shared and then split.
 // WHY-THIS-SHAPE: the rate is read from the snapshot /config is written from. The scripts load for 800 ms, past the 500 ms a
-//       build waits for them, so the second screen is decided before they answer. Copies are counted by the 300-pixel picture
-//       only these scenes hold. Shared then split is told by screen 1's first picture coming while one copy is held: a split
+//       build waits for them, so the second screen is decided before they answer. The scenes held are counted,
+//       not their package's picture, which they hold once between them. Shared then split is told by screen 1's first picture coming while one scene is held: a split
 //       leaves two in the end, and a run count does not restart where screen 0 had no picture yet, so neither tells it.
 // CONTROL: control_batch.sh 2026-12-19 (T63a), NVIDIA, each alone, restored green, --phase pointerShares:
-//       backend/daemon/scene_sessions.h kShareScriptsWait 0 (c5_sharewait) -> "FAIL: the same slow scripted scene that ignores the
-//       pointer is shared by two screens (2 held)"; backend/daemon/wallpaper_manager.cpp snapshot() rate for every built scene
+//       backend/daemon/scene_sessions.h kShareScriptsWait 0 (c5_sharewait, again 2027-01-01, T90d, software driver) -> "FAIL: the same slow
+//       scripted scene that ignores the pointer is shared by two screens (3 scenes held ...)"; backend/daemon/wallpaper_manager.cpp snapshot() rate for every built scene
 //       (c7_rate_all) -> "FAIL: no pointer rate for a scene without parallax or scripts" and "... whose scripts do not read the
 //       cursor, once they answered"; for none (c9_rate_none) -> "FAIL: a pointer rate for a parallax scene" and "... whose scripts
 //       read the cursor"; backend/daemon/we_scripts/scene_scripts.cpp answers always following (c8_scripts_follow) -> "FAIL: no
 //       pointer rate for a scripted scene whose scripts do not read the cursor, once they answered".
+//       2027-01-01 (T90d), software driver: backend/daemon/wallpaper_manager_scenes.cpp findOrBuildSceneSessionLocked() finding none to
+//       share -> "FAIL: the same slow scripted scene ... (3 scenes held ...)"; joining a scene that follows the pointer -> "FAIL: a
+//       scene whose scripts read the cursor is never built shared and then split (... with 1 copies held)";
+//       backend/daemon/we_render/scene_renderer.cpp followsPointer() not asking the scripts -> "FAIL: a scene whose scripts read the cursor
+//       gets a copy for each screen (1 held)".
 void pointerShares(const Scenes& w) {
     const std::string slow = "const from = Date.now(); while (Date.now() - from < 800);\n";
-    const auto held = [] { return imagesOf({kPictureSide, kPictureSide}); };
     {
         const std::string ignores = w.write("610", R"({"id": 1, "image": "models/large.json", "origin": "50 25 0", "size": "100 50", "color": )" +
                                                        scripted(slow + "export function update() { return new Vec3(0, 0, 1); }", R"("1 1 1")") + "}");
@@ -2162,7 +2169,8 @@ void pointerShares(const Scenes& w) {
         if (!begins(*d, 2, parallax, "P4.494")) return;
         const auto blue = [&](int m) { return waitFor(10s, [&] { return scene_rig::near(pixelAt(*d, m, 50), kBlue); }); };
         if (!blue(0) || !blue(1)) return harnessFailure("the slow scripted scene was not shown on both screens");
-        check(held() == 1, "the same slow scripted scene that ignores the pointer is shared by two screens (" + std::to_string(held()) + " held)");
+        check(scenesHeld() == 2, "the same slow scripted scene that ignores the pointer is shared by two screens (" + std::to_string(scenesHeld()) +
+                                     " scenes held with the third screen's)");
         const auto r = [&](int m) { return statusOf(*d, m).pointerRate; };
         check(waitFor(5s, [&] { return !r(0) && !r(1); }), "no pointer rate for a scripted scene whose scripts do not read the cursor, once they answered");
         check(r(2).has_value() && *r(2) > 0, "a pointer rate for a parallax scene");
@@ -2176,13 +2184,13 @@ void pointerShares(const Scenes& w) {
         set(*d, 0, reads);
         set(*d, 1, reads);
         if (!waitFor(15s, [&] { return d->pictures(1) > 0; })) return harnessFailure("the slow cursor scene was not shown on screen 1");
-        const int atFirst = held();
+        const int atFirst = scenesHeld();
         if (!waitFor(15s, [&] { return numberOn(*d, 0) && numberOn(*d, 1); })) {
             return harnessFailure("the slow cursor scene was not shown on both screens");
         }
         check(atFirst == 2, "a scene whose scripts read the cursor is never built shared and then split (screen 1's first picture came with " +
                                 std::to_string(atFirst) + " copies held)");
-        check(held() == 2, "a scene whose scripts read the cursor gets a copy for each screen (" + std::to_string(held()) + " held)");
+        check(scenesHeld() == 2, "a scene whose scripts read the cursor gets a copy for each screen (" + std::to_string(scenesHeld()) + " held)");
         check(statusOf(*d, 0).pointerRate.has_value(), "a pointer rate for a scene whose scripts read the cursor");
     }
 }

@@ -155,8 +155,8 @@ void choices() {
 //       out during a stop is the one"; a stop in force yielding nothing, and giving nothing back -> "FAIL:
 //       nothing is drawn during a stop"; reopenVideosLocked() returning while the choice is stop -> "FAIL: the
 //       video and the scene move again after a stop"; no settling at the end of a stop -> "FAIL: nothing is
-//       drawn until the window has been gone"; refill() to one image fewer -> "FAIL: a screen that moves again
-//       has all its images"; offscreen.cpp keepCurrentOnly() forgetting the views of what it frees -> "FAIL: a
+//       drawn until the window has been gone"; refill() to one image fewer (run again 2027-01-01, T90a) -> "FAIL: a screen that
+//       moves again has all its images"; offscreen.cpp keepCurrentOnly() forgetting the views of what it frees -> "FAIL: a
 //       stop and its end raise no validation message"; backend/daemon/wallpaper_manager.h kStopSettle of 1 s ->
 //       "FAIL: unless set otherwise a stop settles in 2 s". No settling at the end run again 2026-12-16 (T56a).
 // COVERAGE-ASSERT: every one of the things given back is counted present first.
@@ -183,7 +183,8 @@ void stopGivesBack(const Wallpapers& w, bool validated) {
         if (!d.moves(0) || !d.moves(1)) return check(false, "the video and the scene move before the stop");
         d.choose("stop");
         for (int i = 0; i < 3; ++i) static_cast<void>(d.hand(i, ":1.50"));
-        const int depth = static_cast<int>(wallpaperx::kTargetDepth);
+        // One consumer a screen until the stop, which hands each screen's picture to a second.
+        const int depth = static_cast<int>(wallpaperx::kLeastDepth), forTwo = static_cast<int>(wallpaperx::kTargetDepth);
         const auto screens = [] { return imagesOf(kSizes[0]) + imagesOf(kSizes[1]) + imagesOf(kSizes[2]); };
         const auto scene = [&] { return imagesInAll() - screens() - imagesOf(Wallpapers::kStillSize); };
         const int sceneBefore = scene();
@@ -227,7 +228,7 @@ void stopGivesBack(const Wallpapers& w, bool validated) {
             check(*d.pictureAfter(0, ended) - ended >= kSettle && *d.pictureAfter(1, ended) - ended >= kSettle,
                   "nothing is drawn until the window has been gone for the settling time");
         }
-        check(imagesOf(kSizes[0]) == depth && imagesOf(kSizes[1]) == depth, "a screen that moves again has all its images");
+        check(imagesOf(kSizes[0]) == forTwo && imagesOf(kSizes[1]) == forTwo, "a screen that moves again has all its images");
         messages = d.manager.validationCounter();
         if (validated && !d.manager.validationLayerActive()) {
             notVerified("P4.402 (images given back under their readers)", "the validation layer is not active");

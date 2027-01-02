@@ -267,6 +267,8 @@ constexpr int32_t kMonitorReleaseWire = 0;
 // kMaxHeldPerClient, kMaxHoldersPerMonitor): a change there would move both sides of every
 // comparison and keep the checks green for any value.
 constexpr int kExpectedRingDepth = 5;
+// With one consumer or none (kLeastDepth).
+constexpr int kExpectedLeastDepth = 3;
 constexpr int kExpectedHeldPerClient = 2;
 constexpr int kExpectedHoldersPerMonitor = 4;
 
@@ -5523,8 +5525,7 @@ void runBufferHoldChecks(const wallpaperx::WallpaperManager::Config& config, con
     }
     const Handover first = fetchHandover(manager, kMonitorHoldRing, alice);
     const uint64_t firstId = first.bufferId;
-    // CONTROL: wallpaperx::kTargetDepth (backend/daemon/ring_depth.h) set to 1 -> ctest Skipped, "NOT
-    //       VERIFIED -- ... refused to hand it over for want of a free image" (a skip, not a red check).
+    // Not a check: no depth of the ring brings it here, kLeastDepth of 1 failing the next one instead.
     if (firstId == 0) {
         wallpaperx::testing::notVerified(kHoldGoals, whyNoHandover(first) + ", so no consumer ever came to hold an image");
         return;
@@ -5540,13 +5541,11 @@ void runBufferHoldChecks(const wallpaperx::WallpaperManager::Config& config, con
     //       then return nothing and 0 differs from firstId. Which image the pixels actually
     //       landed in is established at the renderer tier by target_ring_probe, whose readback
     //       works on the opaque-fd GPU where a CPU mapping of the exported frame cannot.
-    // CONTROL: wallpaperx::kTargetDepth (backend/daemon/ring_depth.h) set to 2, with this phase
-    //       temporarily moved to the front of main() (in place, an earlier shared-manager phase
-    //       throws NoFreeImage first) -> "FAIL: that render drew into a different image from the
-    //       one the consumer holds", ids printed as 1, 0, 0: the second hand-over is refused as
-    //       the reserve. The "it commits" half stayed green, and depth 1 no longer reaches either
-    //       line -- the first hand-over is refused and the phase reports NOT VERIFIED. So no ring
-    //       depth reddens "it commits"; nothing else was tried. Observed 2026-09-22. Reverted.
+    // CONTROL: wallpaperx::kLeastDepth (backend/daemon/ring_depth.h), what a ring for one consumer
+    //       starts at, set to 2, --phase bufferHold -> "FAIL: that render drew into a different image
+    //       from the one the consumer holds": the second hand-over is refused as the reserve. The "it
+    //       commits" half stayed green; set to 1, that is red too: "FAIL: a render commits while a
+    //       consumer holds the monitor's first image". control_batch.sh 2027-01-01 (T90a), restored green.
     const bool secondCommitted = renderOnce(manager, kMonitorHoldRing, imagePath);
     check(secondCommitted, "a render commits while a consumer holds the monitor's first image");
     const Handover second = secondCommitted ? fetchHandover(manager, kMonitorHoldRing, alice) : Handover{};
@@ -5562,6 +5561,13 @@ void runBufferHoldChecks(const wallpaperx::WallpaperManager::Config& config, con
     for (int i = 0; i < kExpectedHeldPerClient; ++i) {
         if (!everyFillCommitted) break;
         everyFillCommitted = renderOnce(manager, kMonitorHoldRing, imagePath);
+        // GOAL: P4.759 -- one consumer that gives nothing back does not stop the drawing, in a ring
+        //       only as deep as for one: alice holds two of the three images, and bob none yet.
+        // CONTROL: control_batch.sh 2027-01-01 (T90a), --phase bufferHold, restored green: kLeastDepth
+        //       (backend/daemon/ring_depth.h) of 2 with exportCurrentFrame()'s reserve test
+        //       (backend/daemon/wallpaper_manager.cpp) gone -> "FAIL: a render commits while the only
+        //       consumer holds all it may".
+        if (i == 0) check(everyFillCommitted, "a render commits while the only consumer holds all it may");
         const uint64_t id = everyFillCommitted ? fetchFrame(manager, kMonitorHoldRing, bob) : 0;
         if (id == 0) everyFillCommitted = false;
         ringIds.push_back(id);
@@ -5580,11 +5586,11 @@ void runBufferHoldChecks(const wallpaperx::WallpaperManager::Config& config, con
     //       shrinks the derived depth to three -> "FAIL: two consumers hold four of the
     //       monitor's five images, so exactly one is free", printing "the ids handed out were 1,
     //       2, 0", and the phase stops there so no reserve check below is reported as
-    //       established. Observed 2026-09-22. Reverted.
+    //       established. Run again 2027-01-01 (T90a), restored green.
     // CONTROL, the other direction: that same constant raised to 3, which deepens the ring to
     //       seven -> this line stays GREEN, correctly, and the refusal check below goes red,
-    //       printing "the third consumer was handed image 5", with the four later checks that
-    //       depend on that refusal (observed 2026-09-22). That is the right attribution: the
+    //       printing "the third consumer was handed image 5", with the two later checks of
+    //       its count (run again 2027-01-01). That is the right attribution: the
     //       premise held and the daemon's behaviour is what changed. Reverted.
     const bool ringFilled = reserveRender && ringIds.size() == static_cast<size_t>(2 * kExpectedHeldPerClient) &&
                             allDistinct(ringIds);
@@ -5720,20 +5726,16 @@ void runBufferHoldChecks(const wallpaperx::WallpaperManager::Config& config, con
     //       ring. A claim recorded under an empty name could never be withdrawn -- no
     //       ReleaseBuffer names it, no departure announces it -- so it would cost the monitor
     //       an image for the life of the daemon.
-    // WHY-THIS-SHAPE: the unnamed caller is asked for a WHOLE RING'S WORTH of hand-overs, which
-    //       is more than twice its per-consumer cap, and every one is required to name a
-    //       different image. The obvious shape -- two exports and then "a render still commits"
-    //       -- stops one hand-over short of the cap at this depth and would commit either way.
-    //       A single loop is enough because both bounds a recorded claim could hit are inside
-    //       it: charged with claims, the caller is refused at the third hand-over by the cap,
-    //       and if the cap were gone as well the reserve refuses the fifth. Measured: with the
-    //       guard removed it stopped after two, and with the cap disabled as well after four.
+    // WHY-THIS-SHAPE: the unnamed caller is no consumer, so the ring is as deep as for none, and the
+    //       caller is given more hand-overs than the ring has images and than its per-consumer cap. The
+    //       obvious shape -- two exports and then "a render still commits" -- stops short of the cap
+    //       and would commit either way.
     // CONTROL: the `if (!client.empty())` guard around the hand-over record in
     //       WallpaperManager::exportCurrentFrame (backend/daemon/wallpaper_manager.cpp)
     //       removed, so an empty name is recorded like any other -> "FAIL: a caller with no bus
-    //       name is served for a whole ring's worth of renders", printing "it was handed [6, 7]
-    //       before stopping", the only red line in the run.
-    // COVERAGE-ASSERT: the hand-overs are required to name kExpectedRingDepth DIFFERENT images,
+    //       name is served for more renders than the ring has images", printing "it was handed
+    //       [6, 7] before stopping". control_batch.sh 2027-01-01 (T90a), restored green.
+    // COVERAGE-ASSERT: the hand-overs are required to go round kExpectedLeastDepth DIFFERENT images,
     //       not merely to succeed, so a daemon that answered every one from a ring that had
     //       stopped rotating could not pass this.
     {
@@ -5751,12 +5753,14 @@ void runBufferHoldChecks(const wallpaperx::WallpaperManager::Config& config, con
             }
             unnamedIds.push_back(id);
         }
+        constexpr size_t round = kExpectedLeastDepth;
         servedThroughout = servedThroughout && unnamedIds.size() == static_cast<size_t>(kExpectedRingDepth) &&
-                           allDistinct(unnamedIds);
-        static_assert(kExpectedRingDepth > kExpectedHeldPerClient,
+                           allDistinct({unnamedIds.begin(), unnamedIds.begin() + round});
+        for (size_t i = round; servedThroughout && i < unnamedIds.size(); ++i) servedThroughout = unnamedIds[i] == unnamedIds[i - round];
+        static_assert(kExpectedRingDepth > kExpectedHeldPerClient && kExpectedRingDepth > kExpectedLeastDepth,
                       "the loop must exceed the per-consumer cap, or a daemon charging the unnamed caller with "
                       "claims would never be refused and the check would grade nothing");
-        check(servedThroughout, "a caller with no bus name is served for a whole ring's worth of renders");
+        check(servedThroughout, "a caller with no bus name is served for more renders than the ring has images");
         if (!servedThroughout) {
             std::fprintf(stderr, "  it was handed [%s] before stopping, so a claim was charged to a name nothing "
                                  "could withdraw\n",
@@ -5934,7 +5938,7 @@ void runBufferHoldChecks(const wallpaperx::WallpaperManager::Config& config, con
     //       wallpaperx::kFullConsumers lowered to 1 and, separately, wallpaperx::kTargetDepth
     //       set to `1 + kMaxHeldPerClient` (both backend/daemon/ring_depth.h) each produced
     //       "FAIL: two consumers hold four of the monitor's five images, so exactly one is
-    //       free" and nothing below it. Observed 2026-09-22. Both reverted.
+    //       free" and nothing below it. Run again 2027-01-01 (T90a), both restored green.
     const Handover byAnother = fetchHandover(manager, kMonitorHoldNeverReleases, bob);
     check(byAnother.served(), "and the monitor still had images free, so it was the cap that refused and not the "
                               "ring");
@@ -6067,11 +6071,11 @@ void runBufferReleaseWireChecks(const wallpaperx::WallpaperManager::Config& conf
         //       reaches main's catch-all, which prints "unexpected exception: [...NoFreeImage]"
         //       naming neither the phase nor which hand-over, and abandons every phase after
         //       this one (the worker-coalescing checks are graded nowhere else).
-        // CONTROL: wallpaperx::kTargetDepth in backend/daemon/ring_depth.h reduced by one,
-        //       dropping the reserve -> "FAIL: the ring hands out every image but the producer's
+        // CONTROL: wallpaperx::kTargetDepth in backend/daemon/ring_depth.h, what a second consumer
+        //       deepens the ring to, reduced by one, dropping the reserve -> "FAIL: the ring hands out every image but the producer's
         //       reserve", printing "hand-over 4 of 4 was refused with 'io.wallpaperx.Daemon.Error.
-        //       NoFreeImage'", and the phases after this one still ran. Observed 2026-09-22.
-        //       Reverted.
+        //       NoFreeImage'". control_batch.sh 2027-01-01 (T90a), --phase bufferReleaseWire,
+        //       restored green.
         wallpaperx::testing::Frame frame;
         try {
             frame = wallpaperx::testing::getFrame(taker, kMonitorReleaseWire);

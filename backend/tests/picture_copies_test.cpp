@@ -454,13 +454,14 @@ void plan() {
 //       second screen's picture not carried over nor a pass asked for it (s_screens) -> "...: every screen goes on after"; the clock not carried over, at all
 //       (s_clock) or to a scene without copies (s_clockoff) -> "...: the scene's clock goes on". backend/daemon/we_compat/picture_copy.cpp compressing no green (s_pixels)
 //       -> "...: the picture is drawn as it was". backend/daemon/we_render/scene_renderer.cpp telling the shaders of BC3
-//       (s_key) -> "FAIL: a scene drawn from copies asks for the shaders it had".
+//       (s_key) -> "FAIL: a scene drawn from copies asks for the shaders it had". 2027-01-01 (T90d), software driver:
+//       no scene ever shared -> "FAIL (harness): two screens do not share one scene ...".
 void shown(const Scenes& w, const fs::path& dir) {
     const auto d = desk(dir);
     set(*d, 0, w.a());
     set(*d, 1, w.a());
     if (!drawn(*d, {0, 1}, "P4.450")) return;
-    if (!becomes(1, 0)) return harnessFailure("two screens do not share one scene of a plain picture to begin with");
+    if (!becomes(1, 0) || scenesHeld() != 1) return harnessFailure("two screens do not share one scene of a plain picture to begin with");
     // Over two seconds of the scene's clock, which a scene begun again would not have behind it at once.
     if (!waitFor(20s, [&] { const auto seen = centre(*d, 0); return seen && seen->r >= 60; })) return notVerified("P4.450", "the scene's clock could not be read");
     const std::set<std::string> programs = namesIn(dir / "shaders");
@@ -514,13 +515,15 @@ void shown(const Scenes& w, const fs::path& dir) {
 //       note left empty (w_say) -> "FAIL: every screen of a scene that cannot take its copies says so"; recorded at
 //       the count as the build began (w_before) -> "FAIL: a shortage is not tried again ..."; never tried again (w_never) ->
 //       "FAIL: a scene short of its copies takes them ..."; the failure carried into the new scene (w_note) -> "FAIL: the
-//       note goes from every screen ...".
+//       note goes from every screen ...". 2027-01-01 (T90d), software driver: no scene ever shared -> "FAIL (harness): two
+//       screens do not share one scene ...".
 void swapShort(const Scenes& w, const fs::path& dir) {
     const auto d = desk(dir);
     set(*d, 0, w.a());
     set(*d, 1, w.a());
     set(*d, 2, w.other(true));
     if (!drawn(*d, {0, 1, 2}, "P4.451") || !becomes(1, 0)) return;
+    if (scenesHeld() != 2) return harnessFailure("two screens do not share one scene, beside the third's");
     {
         // Short only once something was given back meanwhile.
         const reads::Ruled hold([&](const std::string& file, off_t) { return reads::isCopy(file) ? reads::kHold : reads::kPass; });
@@ -549,6 +552,8 @@ void swapShort(const Scenes& w, const fs::path& dir) {
 //       the shortage passed on as the scene's failure (f_throw) -> "FAIL: a scene whose copies cannot be read for now is
 //       drawn"; not recorded (f_note) -> "FAIL: a scene first built short of its copies ..."; never tried again (w_never) ->
 //       "FAIL: a scene first built short of them takes ..."; the leaving counted (f_leave) -> "FAIL: leaving a scene ...".
+//       2027-01-01 (T90d), software driver: no scene ever shared -> "FAIL (harness): two screens do not share one scene ...";
+//       scenes with other values shared -> "FAIL: a screen given other values gets a scene of its own".
 void firstShort(const Scenes& w, const fs::path& dir) {
     const auto d = desk(dir);
     d->manager.startPreparing();
@@ -566,13 +571,14 @@ void firstShort(const Scenes& w, const fs::path& dir) {
     }
     if (!giveBack(*d, w)) return;
     if (!becomes(0, 1)) return check(false, "a scene first built short of them takes its copies once something is given back");
+    if (scenesHeld() != 2) return harnessFailure("two screens do not share one scene, beside the third's");
 
     // Screen 1 leaves the scene it shares, which stays, for one of its own. Only the first build is short: another
     // would have the copies.
     const reads::Ruled rule([](const std::string& file, off_t) { return reads::isCopy(file) && plain() == 0 ? EMFILE : reads::kPass; });
     if (d->manager.setWallpaperProperties(1, {{"scene.extra", true}})) d->worker.post(1);
     d->worker.wake();
-    if (!waitFor(20s, [&] { return imagesOf(kPicture) == 2; })) return check(false, "a screen given other values gets a scene of its own");
+    if (!waitFor(20s, [&] { return scenesHeld() == 3 && imagesOf(kPicture) == 2; })) return check(false, "a screen given other values gets a scene of its own");
     check(goOn(*d, {0, 1}, 20) && plain() == 1 && compressed() == 1 && !noteOf(*d, 1).empty(),
           "leaving a scene other screens still show is nothing given back for a scene short of its copies");
 }
@@ -584,6 +590,7 @@ void firstShort(const Scenes& w, const fs::path& dir) {
 //       note left empty (w_say) -> "FAIL: every screen of a scene whose item ..."; recorded as a shortage (i_again) -> "FAIL: an
 //       item at fault is not tried again ..."; the note left when the failure is forgotten (i_gone) -> "FAIL: the note goes
 //       once ..."; the failure not forgotten by switching off (i_offon) -> "FAIL: an item at fault is tried again ...".
+//       2027-01-01 (T90d), software driver: no scene ever shared -> "FAIL (harness): two screens do not share one scene ...".
 void itemFault(const Scenes& w, const fs::path& dir) {
     const auto d = desk(dir);
     set(*d, 0, w.a());
@@ -591,6 +598,7 @@ void itemFault(const Scenes& w, const fs::path& dir) {
     set(*d, 2, w.other(true));
     d->manager.startPreparing();
     if (!drawn(*d, {0, 1, 2}, "P4.451") || !becomes(0, 1)) return check(false, "a scene shown takes its copies");
+    if (scenesHeld() != 2) return harnessFailure("two screens do not share one scene, beside the third's");
     compress(*d, "off");
     if (!becomes(1, 0)) return check(false, "a scene shown gives up its copies");
     {

@@ -779,21 +779,186 @@ bool WallpaperManager::targetsSized(int monitorId, OutputSize size) const {
            m_targets->get(monitorId).height == size.height;
 }
 
+namespace {
+
+// How long a consumer has had a monitor to itself before the images a second one needed go.
+constexpr std::chrono::seconds kAloneFor{10};
+// How soon after the images for a second consumer could not be made it is tried again: doubled each time up to the last,
+// and from the first again whenever that consumer asks, as it does while the picture moves.
+constexpr std::chrono::seconds kShortRingWait{2};
+constexpr std::chrono::seconds kLongestShortRingWait{16};
+// For images out of every ring that the GPU may still draw into; where something plays, a round comes sooner.
+constexpr std::chrono::seconds kRetiredImagesWait{1};
+
+// Whether the clock is to look at a ring that many consumers held images of, now that `left` do: it may be deeper than it
+// needs, or its monitor held by nobody.
+bool clockOwed(std::size_t before, std::size_t left) { return left < before && left < 2; }
+
+}  // namespace
+
 bool WallpaperManager::ensureTargets(int monitorId, OutputSize size) {
     if (targetsSized(monitorId, size)) {
         // settleStopLocked() leaves a monitor the one it shows, which stays up and in its readers' hands.
-        if (m_targets->depth(monitorId) < kTargetDepth) m_targets->refill(monitorId, kTargetDepth);
-        return false;
+        std::size_t readers = 0;
+        if (m_targets->depth(monitorId) < 2) {
+            std::lock_guard<std::mutex> stateLock(m_stateMutex);
+            if (const auto it = m_monitors.find(monitorId); it != m_monitors.end()) readers = it->second.holds.size();
+        }
+        if (readers < 2) {
+            m_targets->refill(monitorId, kLeastDepth);
+            return false;
+        }
+        if (refillRingLocked(monitorId, kShortRingWait, Relief::KeptStillsThenIdleScene)) return false;
+        // With fewer than they need, one that gives nothing back would leave the other without a picture to come.
+        // New images are in nobody's hands: the first to ask has enough, and the next is the newcomer.
     }
 
-    m_targets->create(monitorId, size.width, size.height, kTargetDepth);
+    m_targets->create(monitorId, size.width, size.height, kLeastDepth);
     forgetImages(monitorId);
     return true;
+}
+
+bool WallpaperManager::deepenRingLocked(int monitorId, const std::string& client) {
+    std::size_t consumers = 0;
+    bool holds = false;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        const auto it = m_monitors.find(monitorId);
+        if (it == m_monitors.end()) return true;
+        holds = std::ranges::contains(it->second.holds, client, &BufferHold::client);
+        consumers = it->second.holds.size() + (holds ? 0 : 1);
+    }
+    if (consumers < 2) return true;
+    const std::size_t depth = m_targets->depth(monitorId);
+    if (depth >= ringDepthFor(consumers)) {
+        m_rings.insert_or_assign(monitorId, RingShared{});
+        return true;
+    }
+    // The one image settleStopLocked() left is anyone's: a render makes others before it draws.
+    if (depth < 2) return true;
+    if (const auto ring = m_rings.find(monitorId); ring != m_rings.end()) {
+        if (RingShort* const shortOf = std::get_if<RingShort>(&ring->second)) {
+            // Left to the clock, which tells everyone refused; only brought forward.
+            *shortOf = RingShort{std::min(shortOf->again, std::chrono::steady_clock::now() + kShortRingWait), kShortRingWait};
+            return holds;
+        }
+    }
+    // One that holds images already goes by what is free, as ever: it is a newcomer that waits.
+    return refillRingLocked(monitorId, kShortRingWait, Relief::KeptStills) || holds;
+}
+
+bool WallpaperManager::refillRingLocked(int monitorId, std::chrono::seconds wait, Relief relief) {
+    RingState& ring = m_rings[monitorId];
+    try {
+        retryOnShortageLocked(relief, [&] { m_targets->refill(monitorId, kTargetDepth); });
+        ring = RingShared{};
+        return true;
+    } catch (const std::exception& e) {
+        // A fault is not recorded as the GPU's health, on which every screen stands still until a render is asked for.
+        if (!std::holds_alternative<RingShort>(ring)) {
+            std::fprintf(stderr, "wallpaperx-daemon: monitor %d cannot have the %u images a second consumer needs, which waits for them: %s\n",
+                         monitorId, kTargetDepth, sanitizeForLog(e.what(), 1024).c_str());
+        }
+        ring = RingShort{std::chrono::steady_clock::now() + wait, wait};
+        return false;
+    }
+}
+
+void WallpaperManager::settleRingsLocked(SteadyTime now, ClockRound& round) {
+    if (!m_targets) return;
+    const auto sooner = [&round](SteadyTime at) {
+        if (!round.nextDue || at < *round.nextDue) round.nextDue = at;
+    };
+    const uint64_t givenBack = m_givenBack;
+    for (auto next = m_rings.begin(); next != m_rings.end();) {
+        const auto entry = next++;
+        const int monitorId = entry->first;
+        RingState& ring = entry->second;
+        std::size_t consumers = 0;
+        // Of a ring that is short: someone asks for its pictures and holds none.
+        bool waited = false;
+        std::optional<uint64_t> readable;
+        {
+            std::lock_guard<std::mutex> stateLock(m_stateMutex);
+            if (const auto it = m_monitors.find(monitorId); it != m_monitors.end()) {
+                const std::vector<BufferHold>& holds = it->second.holds;
+                consumers = holds.size();
+                waited = std::holds_alternative<RingShort>(ring) && std::ranges::any_of(m_askedForPictures, [&](const auto& asker) {
+                    return asker.second.test(static_cast<std::size_t>(monitorId)) && !std::ranges::contains(holds, asker.first, &BufferHold::client);
+                });
+                if (frameStillReadableLocked(it->second)) readable = it->second.generation;
+            }
+        }
+        // For whoever was refused to ask again. With no picture to take, the next one tells them.
+        const auto tell = [&] {
+            const auto told = [&](const ClockRound::Shown& picture) { return picture.monitorId == monitorId; };
+            if (readable && std::ranges::none_of(round.shown, told)) round.shown.push_back(ClockRound::Shown{monitorId, *readable});
+        };
+        const std::size_t depth = m_targets->depth(monitorId);
+        if (depth < 2) {
+            // Gone, or a stop has left the one that is anyone's, whatever a reader was refused for.
+            if (!std::holds_alternative<RingAlone>(ring)) tell();
+            m_rings.erase(entry);
+            continue;
+        }
+        if (const RingShort* const shortOf = std::get_if<RingShort>(&ring)) {
+            // Whoever was refused is gone or was served since, or those that kept it from what there is are gone, which told it.
+            if (consumers == 0 || (consumers == 1 && !waited)) {
+                m_rings.erase(entry);
+                continue;
+            }
+            if (now < shortOf->again) {
+                sooner(shortOf->again);
+                continue;
+            }
+            const RingShort tried = *shortOf;
+            if (!refillRingLocked(monitorId, std::min(2 * tried.wait, kLongestShortRingWait), Relief::KeptStills)) {
+                if (tried.lastCall) {
+                    m_rings.erase(entry);
+                    continue;
+                }
+                RingShort& again = std::get<RingShort>(ring);
+                // One that still wants the picture asks at this, which starts the tries over. One that does not is no reason for more.
+                if (tried.wait == kLongestShortRingWait) {
+                    again.lastCall = true;
+                    tell();
+                }
+                sooner(again.again);
+                continue;
+            }
+            tell();
+        } else if (depth <= kLeastDepth) {
+            m_rings.erase(entry);
+            continue;
+        }
+        if (consumers > 1) {
+            ring = RingShared{};
+            continue;
+        }
+        if (!std::holds_alternative<RingAlone>(ring)) ring = RingAlone{now};
+        if (const SteadyTime at = std::get<RingAlone>(ring).since + kAloneFor; now < at) {
+            sooner(at);
+            continue;
+        }
+        // None can come to be held before shrink(): that takes m_gpuMutex.
+        std::vector<uint64_t> held;
+        {
+            std::lock_guard<std::mutex> stateLock(m_stateMutex);
+            held = heldBuffersLocked(monitorId);
+        }
+        m_targets->shrink(monitorId, kLeastDepth, held);
+        m_rings.erase(entry);
+    }
+    if (m_targets->freeRetired()) ++m_givenBack;
+    if (m_targets->holdsRetired()) sooner(now + kRetiredImagesWait);
+    // What waits for that was looked at earlier in the round.
+    if (m_givenBack != givenBack) sooner(now);
 }
 
 void WallpaperManager::releaseTarget(int monitorId) {
     if (m_targets && m_targets->has(monitorId)) {
         m_targets->destroy(monitorId);
+        if (!m_targets->has(monitorId)) ++m_givenBack;
         forgetImages(monitorId);
     }
 }
@@ -1041,7 +1206,7 @@ std::vector<int> WallpaperManager::releaseBuffer(const std::string& client, int 
     requireValidMonitorId(monitorId);
 
     std::vector<int> toRender;
-    bool unheld = false;
+    bool owed = false;
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         // Refused rather than read as "everything": a number past the latest would end claims on
@@ -1052,17 +1217,18 @@ std::vector<int> WallpaperManager::releaseBuffer(const std::string& client, int 
         auto it = m_monitors.find(monitorId);
         if (it == m_monitors.end()) return {};
 
+        const std::size_t before = it->second.holds.size();
         if (!releaseHandoversLocked(it->second, client, bufferId, handover)) return {};
-        unheld = it->second.holds.empty();
+        owed = clockOwed(before, it->second.holds.size());
         reportFreedImageLocked(monitorId, it->second, toRender, announce);
     }
-    if (unheld) wakeClock();
+    if (owed) wakeClock();
     return toRender;
 }
 
 std::vector<int> WallpaperManager::forgetHeldBuffers(const std::string& client, std::vector<FrameAvailable>* announce) {
     std::vector<int> toRender;
-    bool unheld = false;
+    bool owed = false;
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         m_descriptorRefusals.erase(client);
@@ -1075,11 +1241,11 @@ std::vector<int> WallpaperManager::forgetHeldBuffers(const std::string& client, 
             const size_t before = state.holds.size();
             std::erase_if(state.holds, [&client](const BufferHold& hold) { return hold.client == client; });
             if (state.holds.size() == before) continue;
-            unheld = unheld || state.holds.empty();
+            owed = owed || clockOwed(before, state.holds.size());
             reportFreedImageLocked(monitorId, state, toRender, announce);
         }
     }
-    if (unheld) wakeClock();
+    if (owed) wakeClock();
     return toRender;
 }
 
@@ -1087,10 +1253,13 @@ std::vector<int> WallpaperManager::withdrawHandover(int monitorId, const std::st
                                                     const FrameHandle& handle, std::vector<FrameAvailable>* announce) {
     if (!handle.handover) return {};
 
+    ClockWakeAtExit wake{*this};
     std::lock_guard<std::mutex> stateLock(m_stateMutex);
     auto it = m_monitors.find(monitorId);
     if (it == m_monitors.end()) return {};
+    const std::size_t before = it->second.holds.size();
     if (!undoHandoverLocked(it->second, client, handle.frame.bufferId, *handle.handover)) return {};
+    wake.owed = clockOwed(before, it->second.holds.size());
 
     std::vector<int> toRender;
     reportFreedImageLocked(monitorId, it->second, toRender, announce);
@@ -3464,10 +3633,10 @@ SteadyTime WallpaperManager::idleReleaseAt(std::optional<SteadyTime>& idleSince,
 }
 
 void WallpaperManager::retryOnShortageLocked(Relief relief, void (*attempt)(void*), void* context) {
-    // Cheapest first: what scenes replaced costs nothing, a kept still only a decode to bring back. Each
+    // Cheapest first: what was replaced costs nothing, a kept still only a decode to bring back. Each
     // step is tried once, and one that frees nothing is passed over rather than spending a retry.
-    enum class Next { RetiredSceneParts, KeptStills, IdleScene, IdleVideo, Nothing };
-    Next next = Next::RetiredSceneParts;
+    enum class Next { RetiredImages, RetiredSceneParts, KeptStills, IdleScene, IdleVideo, Nothing };
+    Next next = Next::RetiredImages;
     for (;;) {
         try {
             attempt(context);
@@ -3475,18 +3644,25 @@ void WallpaperManager::retryOnShortageLocked(Relief relief, void (*attempt)(void
         } catch (const std::exception&) {
             if (!classifyFailure().exhausted) throw;
             bool freed = false;
-            if (next == Next::RetiredSceneParts) {
+            if (next == Next::RetiredImages) {
+                freed = m_targets->dropRetired();
+                if (freed) ++m_givenBack;
+                next = Next::RetiredSceneParts;
+            }
+            if (!freed && next == Next::RetiredSceneParts) {
                 freed = dropRetiredScenePartsLocked();
                 next = Next::KeptStills;
             }
             if (!freed && next == Next::KeptStills) {
                 freed = dropKeptStillsLocked();
-                next = relief == Relief::KeptStillsThenIdleSession ? Next::IdleScene : Next::Nothing;
+                next = relief == Relief::KeptStills ? Next::Nothing : Next::IdleScene;
             }
             // Two steps: they give back different things, so one freed does not stand in for the other.
             if (!freed && next == Next::IdleScene) {
                 freed = releaseIdleSceneSessionLocked(SceneGivenBack::Shortage);
-                next = Next::IdleVideo;
+                // Its canvases' memory goes only once those still shown have left it.
+                if (freed) dropRetiredScenePartsLocked();
+                next = relief == Relief::KeptStillsThenIdleSession ? Next::IdleVideo : Next::Nothing;
             }
             if (!freed && next == Next::IdleVideo) {
                 freed = evictIdleVideoSessionLocked();
@@ -4205,6 +4381,8 @@ ClockRound WallpaperManager::advanceVideo(SteadyTime now) {
     advanceScenesLocked(round);
     // A round follows every pass, so what one gave back, or took for a scene and let go of, is seen here too.
     if (std::exchange(m_givenBackReturned, m_givenBack) != m_givenBack) m_memoryReturn.ask();
+    // After all that announces a picture, so that none is announced twice.
+    settleRingsLocked(now, round);
     return round;
 }
 
@@ -5242,11 +5420,17 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
         // A pass that cannot draw anywhere is refused before the decode, so it costs nothing.
         // Only images that are kept can all be held: a rebuild clears every hold, and what
         // settleStopLocked() left is added to below.
-        if (targetsSized(monitorId, size) && m_targets->depth(monitorId) == kTargetDepth) {
+        if (targetsSized(monitorId, size) && m_targets->depth(monitorId) > 1) {
             std::lock_guard<std::mutex> stateLock(m_stateMutex);
             deferred = m_targets->nextUnheld(monitorId, heldBuffersLocked(monitorId)) == nullptr;
         }
 
+        // No video is given back for them: `clip` may be the session an eviction would choose.
+        const auto ensureImages = [&] {
+            retryOnShortageLocked(Relief::KeptStillsThenIdleScene, [&] {
+                if (ensureTargets(monitorId, size)) rebuilt = true;
+            });
+        };
         if (!deferred) {
             // Whatever is drawn is ready before the images are rebuilt, so a redraw at a new size
             // goes without a frame for the draw only, not for the decode or the upload. The render
@@ -5287,6 +5471,8 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                 // Building one carries its own record and its own relief of a shortage, as a video's
                 // open does.
                 scene = &sceneSessionLocked(monitorId, path, wallpaperSeq, {size, laid, output}, sceneNotApplied, breaks);
+                // Not one to give back for memory while this pass draws with it.
+                scene->idleSince.reset();
             } else {
                 bool playsOn = false;
                 {
@@ -5325,9 +5511,10 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                     }
                 }
                 if (std::holds_alternative<VideoSession::CatchingUp>(clip->clock)) {
-                    // While the GPU lock is held only a new request can drop the frame, and that
-                    // supersedes this pass, so a frame found here is the one in place at the commit.
+                    // While the GPU lock is held, only a new request can drop the frame once the images are
+                    // ensured, and that supersedes this pass, so a frame found here is the one in place at the commit.
                     if (targetsSized(monitorId, size)) {
+                        ensureImages();
                         std::lock_guard<std::mutex> stateLock(m_stateMutex);
                         const auto it = m_monitors.find(monitorId);
                         keepsFrame = it != m_monitors.end() && it->second.hasFrame &&
@@ -5340,11 +5527,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                 }
             }
 
-            // For a kept picture too, whose images may be one, which the clock could not draw the next into.
-            // Kept stills only: `clip` may be the session an eviction would choose.
-            retryOnShortageLocked(Relief::KeptStills, [&] {
-                if (ensureTargets(monitorId, size)) rebuilt = true;
-            });
+            ensureImages();
             if (!keepsFrame) {
                 // Nothing can claim an image between here and the submit: a hand-over needs
                 // m_gpuMutex, which this pass holds, and a release only ever frees one.
@@ -5381,7 +5564,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                         runSceneScriptsLocked(*scene, sceneAt);
                         const OutputSize drawnAt{target->width, target->height};
                         try {
-                            retryOnShortageLocked(Relief::KeptStills, [&] {
+                            retryOnShortageLocked(Relief::KeptStillsThenIdleScene, [&] {
                                 prepareSceneViewLocked(*scene, drawnAt, laid, sceneAt, postProcessing,
                                                        we::CanvasShortfall::Throw);
                             });
@@ -5503,9 +5686,9 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
         // frame; the running count is in GetStatus for anyone who wants the rest.
         if (refusals == 1) {
             std::fprintf(stderr,
-                         "wallpaperx-daemon: monitor %d has no free image -- all %u are being read, so this "
+                         "wallpaperx-daemon: monitor %d has no free image -- all %zu are being read, so this "
                          "render waits for a consumer to release one\n",
-                         monitorId, kTargetDepth);
+                         monitorId, m_targets->depth(monitorId));
         }
         return {};
     }
@@ -5560,8 +5743,6 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                     sceneBroken = true;
                     drawSceneLocked(*scene, monitorId, *target, drawnWith, sceneAt, sceneAt);
                     sceneBroken = false;
-                    // What it holds is wanted again from here, whatever the clock had found.
-                    scene->idleSince.reset();
                 } else {
                     clipBroken = true;
                     clip->pipeline->draw(*m_targets, *target, drawnWith);
@@ -5764,6 +5945,10 @@ FrameExport WallpaperManager::exportCurrentFrame(int monitorId, const std::strin
                                  " is marked as rendered but has no offscreen target");
     }
 
+    // Before `target` is taken, which this may move.
+    const bool roomForClient = client.empty() || deepenRingLocked(monitorId, client);
+    // The clock tries again for it.
+    wake.owed = !roomForClient;
     const OffscreenTarget& target = m_targets->get(monitorId);
 
     // What this reply will carry, decided before admission because that is what it is charged.
@@ -5807,7 +5992,7 @@ FrameExport WallpaperManager::exportCurrentFrame(int monitorId, const std::strin
             }
             const uint64_t number = m_lastHandover + 1;
             Handover next = withHandover(it->second.holds, client, target.bufferId, number, descriptors);
-            if (next.outcome == Handover::Outcome::Refused ||
+            if (!roomForClient || next.outcome == Handover::Outcome::Refused ||
                 (m_targets->depth(monitorId) > 1 &&
                  m_targets->nextUnheld(monitorId, flattenHolds(next.holds)) == nullptr)) {
                 ++it->second.refusedHandovers;
@@ -5824,7 +6009,7 @@ FrameExport WallpaperManager::exportCurrentFrame(int monitorId, const std::strin
                 const std::vector<BufferHold>& holders = it->second.holds;
                 if (std::none_of(holders.begin(), holders.end(),
                                  [&client](const BufferHold& hold) { return hold.client == client; })) {
-                    wake.owed = collectedLocked(it->second);
+                    wake.owed = collectedLocked(it->second) || wake.owed;
                 }
                 return out;
             }
@@ -5847,7 +6032,9 @@ FrameExport WallpaperManager::exportCurrentFrame(int monitorId, const std::strin
         if (record) {
             std::lock_guard<std::mutex> stateLock(m_stateMutex);
             auto it = m_monitors.find(monitorId);
+            const std::size_t before = it != m_monitors.end() ? it->second.holds.size() : 0;
             if (it != m_monitors.end() && undoHandoverLocked(it->second, client, target.bufferId, *record)) {
+                wake.owed = wake.owed || clockOwed(before, it->second.holds.size());
                 try {
                     reportFreedImageLocked(monitorId, it->second, toRender, announce);
                 } catch (...) {

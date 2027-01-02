@@ -1078,15 +1078,17 @@ void DbusService::completeFrame(FrameCall call, int32_t monitorId, const std::st
             // a consumer refused while a video plays is refused again for every picture.
             if (exported.firstRefusal) {
                 std::printf("wallpaperx-daemon: %s(monitor=%d) refused for %s -- no image may be handed over "
-                            "until one is released\n",
+                            "until one is released or more can be made\n",
                             method, monitorId, sanitizeForLog(client).c_str());
                 std::fflush(stdout);
             }
             call.returnError(sdbus::Error(sdbus::Error::Name{kErrorNoFreeImage},
                                           "monitor " + std::to_string(monitorId) +
                                               " has no image to hand over -- one must stay free for the next "
-                                              "render, and nothing is taken back from a consumer that may still "
-                                              "be reading; ask again when the daemon announces a frame"));
+                                              "render, nothing is taken back from a consumer that may still be "
+                                              "reading, and for a second consumer more of them may have to be made "
+                                              "first, which memory or the GPU (GetStatus) can put off; ask again when "
+                                              "the daemon announces a frame"));
             return;
         }
         if (exported.reason == NoFrameReason::TooManyDescriptors) {

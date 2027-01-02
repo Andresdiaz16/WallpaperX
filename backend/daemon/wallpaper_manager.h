@@ -18,8 +18,8 @@
 #include "scene_wallpaper.h"
 #include "screen_focus.h"
 #include "sound_setting.h"
-// kTargetDepth and the two numbers behind it: separate because the KDE plugin sizes its import
-// cache against them and cannot include this header.
+// How many images a monitor has: separate because the KDE plugin sizes its import cache against the
+// most of them and cannot include this header.
 #include "ring_depth.h"
 #include "daemon/we_scripts/pointer.h"
 #include "video/picture_skip.h"
@@ -484,9 +484,10 @@ enum class NoFrameReason {
     Unsupported,     // the recorded type (shader) cannot be rendered by this build,
                      // so no amount of waiting or retrying will produce a frame
     NoFreeImage,     // there IS a frame, but no image may be handed over: it would leave the
-                     // producer nowhere to draw, or this consumer already holds its fill.
+                     // producer nowhere to draw, this consumer already holds its fill, or it would
+                     // be the second and the images two need could not be made.
                      // Temporary: a release frees the ring, and every release is announced with
-                     // FrameReady.
+                     // FrameReady, as are those images once there is memory for them.
     TooManyDescriptors,  // there is a frame, but this consumer has kMaxDescriptorsPerClient
                          // descriptors it has not given back. Its own doing, and temporary: a
                          // release or leaving the bus ends them.
@@ -1194,7 +1195,8 @@ public:
     //
     // Every bound on the holds is a refusal, reported as NoFreeImage: the hand-over that would
     // take the producer's last free image, the one past kMaxHeldPerClient, the one from a
-    // consumer past kMaxHoldersPerMonitor. Nothing may be taken back from a consumer that could
+    // consumer past kMaxHoldersPerMonitor, and a second consumer's first where the ring cannot be
+    // made deep enough for two (deepenRingLocked()). Nothing may be taken back from a consumer that could
     // still be sampling it, so declining the request is the only bound that does not risk
     // drawing into an image being read. One past kMaxDescriptorsPerClient is refused as
     // TooManyDescriptors, before any of those.
@@ -1254,8 +1256,9 @@ public:
     // may ask again. A monitor can be in both: a redraw at a new size is owed while the frame it
     // replaces is still served.
     //
-    // Wakes the clock when this leaves a monitor held by nobody, which can make planRestart() due.
-    // Only then: a playing video's pictures are released one per frame while the next is held.
+    // Wakes the clock when this leaves a monitor held by nobody, which can make planRestart() due, or by one
+    // consumer of several, whose ring is then deeper than it needs (settleRingsLocked()). Only then: a playing
+    // video's pictures are released one per frame while the next is held.
     std::vector<int> releaseBuffer(const std::string& client, int monitorId, uint64_t bufferId, uint64_t handover,
                                    std::vector<FrameAvailable>* announce = nullptr);
 
@@ -1267,8 +1270,8 @@ public:
 
     // Takes back the hand-over exportCurrentFrame() recorded for `handle`, because its reply never
     // reached the bus: that reply's descriptors only, and the claim itself only if no earlier
-    // hand-over is outstanding. Nothing if a release or departure ended the claim meanwhile. Returns and announces
-    // as releaseBuffer() does when the claim ends.
+    // hand-over is outstanding. Nothing if a release or departure ended the claim meanwhile. Returns, announces and
+    // wakes the clock as releaseBuffer() does when the claim ends.
     //
     // Call on the render worker, before it runs another export: the undo is exact only while no
     // other export can have ended and re-created this claim.
@@ -1665,13 +1668,43 @@ private:
     // Both called with m_gpuMutex held, and both drop the monitor's holds and frame when they
     // change which images exist: a claim on an image that has been freed names an id nothing
     // will ever hand out again.
-    // ensureTargets() answers whether it replaced the images.
+    // ensureTargets() answers whether it replaced the images. It makes the ring kLeastDepth deep; the consumers
+    // make it deeper, below. One that a stop left with an image several hold is made deep enough for them, or replaced
+    // where that cannot be.
     bool ensureTargets(int monitorId, OutputSize size);
     void releaseTarget(int monitorId);
 
     // Whether this monitor has images at `size`, which ensureTargets() then keeps, adding any missing from
     // the set. Caller must hold m_gpuMutex.
     bool targetsSized(int monitorId, OutputSize size) const;
+
+    // A ring is ringDepthFor() the consumers that hold images of it: made deeper before a second one is handed its
+    // first, and as deep as for one again once that has been alone for a while. Where a second one came or was refused
+    // it is one of these, guarded by m_gpuMutex:
+    struct RingShared {};
+    struct RingAlone {
+        std::chrono::steady_clock::time_point since;
+    };
+    // The images for it could not be made, for want of memory or by a fault of the GPU. Only settleRingsLocked() ends this, and tells
+    // everyone who was refused: once they are made, or a stop has left the one image that is anyone's.
+    struct RingShort {
+        std::chrono::steady_clock::time_point again;
+        std::chrono::seconds wait{};
+        // After the longest wait they were told all the same: nobody having asked by `again`, that is the last try.
+        bool lastCall = false;
+    };
+    using RingState = std::variant<RingShared, RingAlone, RingShort>;
+    // Makes the ring as deep as `client` and those that hold images of it need; false where that cannot be and `client`
+    // holds none. One that is RingShort already is tried again only by the clock. May move the images. Caller must hold
+    // m_gpuMutex and not m_stateMutex.
+    bool deepenRingLocked(int monitorId, const std::string& client);
+    enum class Relief;
+    // That attempt, whoever asks; `wait` is RingShort's after a failure.
+    bool refillRingLocked(int monitorId, std::chrono::seconds wait, Relief relief);
+    // The rest of the above, once a round: rings made shallower, the images that took out of them freed once the GPU has
+    // finished with them, and those that are short tried again.
+    // Caller must hold m_gpuMutex and not m_stateMutex.
+    void settleRingsLocked(std::chrono::steady_clock::time_point now, ClockRound& round);
 
     // One attempt at renderPending()'s work. `superseded` means a newer request overtook it before
     // it committed. `rebuilt` is set when this attempt replaced the images. Caller must hold
@@ -2098,16 +2131,18 @@ private:
     std::chrono::steady_clock::time_point idleReleaseAt(std::optional<std::chrono::steady_clock::time_point>& idleSince,
                                                         std::chrono::steady_clock::time_point now, bool paused) const;
 
-    // What a shortage may be relieved with, besides the canvases and text pictures scenes have replaced,
-    // which always go first. Kept stills give back only video memory; an idle session gives back a
+    // What a shortage may be relieved with, besides images out of every ring, the canvases and text pictures scenes have
+    // replaced and the memory their canvases are to move out of, which always go first. Kept stills give back only video memory; an idle session gives back a
     // scene's textures, or a video's decoder and the file descriptor it holds. An attempt holding a
-    // session pointer must not close one, since the session it closes may be that one.
-    enum class Relief { KeptStills, KeptStillsThenIdleSession };
+    // session pointer must not close one of that kind, since the session it closes may be that one; a pass
+    // with a scene marks it as not idle first.
+    enum class Relief { KeptStills, KeptStillsThenIdleScene, KeptStillsThenIdleSession };
 
     // Runs `attempt`, and each time it fails for want of a resource, frees the next of what there is --
-    // what scenes have replaced, waiting for the frames drawn with it; then, as `relief` allows, every
-    // kept still, one idle scene session, and one idle video session, each step once; the scene first
-    // since its picture stays and it is rebuilt from cached shaders -- and runs it again. A scene freed
+    // the images taken out of rings, then what scenes replaced or are to move out of, each waiting for the frames
+    // drawn with it; then, as `relief` allows, every kept still, one idle scene session, with what that leaves the others
+    // to move out of, and one idle video session, each step once; the scene first since its picture stays and it is
+    // rebuilt from cached shaders -- and runs it again. A scene freed
     // does not spare the video: they give back different things. What the last attempt throws
     // propagates, and what a failed device throws at the wait. Caller must hold m_gpuMutex and not
     // m_stateMutex.
@@ -2352,6 +2387,8 @@ private:
     // decode thread was left running: before the video sessions, so that is known by then.
     OwnedDevice m_device;
     std::unique_ptr<OffscreenTargetManager> m_targets;
+    // By monitor, of rings that a second consumer came to.
+    std::map<int, RingState> m_rings;
 
     // Each consumer's acquire timeline, by DBus unique name. Split between the two locks: the list
     // and `departed` are m_stateMutex's, so the bus thread can mark a departure without touching the
@@ -2603,7 +2640,7 @@ private:
 
     // Counts what the daemon gave back that a build may have failed for want of: a scene session
     // freed, closed or losing a screen (but see leaveSceneSessionLocked()), a video session closed,
-    // a kept still dropped. Only compared for having moved. Guarded by m_gpuMutex.
+    // a kept still dropped, a monitor's images freed or its ring made shallower. Only compared for having moved. Guarded by m_gpuMutex.
     uint64_t m_givenBack = 0;
     // As it was when m_memoryReturn was last asked; nothing once a scene has been built since, for what that took.
     // Guarded by m_gpuMutex.
@@ -2797,9 +2834,10 @@ private:
     // shown is not the one asked for, or when it ran out of memory: never a reason to lose the picture.
     // Caller must hold m_gpuMutex and m_stateMutex.
     void settleSceneStatusLocked(SceneSession& session) noexcept;
-    // Frees what every session's renderer replaced and still holds, waiting for the GPU; whether there was
-    // any. Not counted in m_givenBack: a moving scene makes more of it all the time, so a build kept back
-    // until that moves would be tried without end. Caller must hold m_gpuMutex and not m_stateMutex.
+    // Frees what the sessions' renderers replaced and still hold, waiting for the GPU, and moves their canvases out of memory
+    // they are to leave, due yet or not (SceneRenderer::moveCanvases()). True where there was something to free before the
+    // moves, or less is held after them. Not counted in m_givenBack: a moving scene makes more of it
+    // all the time, so a build kept back until that moves would be tried without end. Caller must hold m_gpuMutex and not m_stateMutex.
     bool dropRetiredScenePartsLocked();
 
     // Puts the session's renderer at the moment `now` and builds what drawSceneLocked() needs for a target of `size`
@@ -2835,6 +2873,9 @@ private:
     // renderer unusable. Caller must hold m_gpuMutex.
     void drawSceneLocked(SceneSession& session, int monitorId, const OffscreenTarget& target, const Placement& drawnWith,
                          std::chrono::steady_clock::time_point now, std::chrono::steady_clock::time_point slot);
+    // Logs the exception being handled after `what` failed, and, for `faultIsHealth`, records a GPU fault in the gpu
+    // health. Only from a catch block, and not under m_stateMutex.
+    void noteSceneFailure(const char* what, bool faultIsHealth = true) noexcept;
     // Tells the session's renderer which views its screens are drawn at, so it keeps what it built
     // for those, frees the rest and shrinks its effects' canvases to them, freeing every canvas block a
     // growth or shrink replaced (SceneRenderer::keep()). Waits for the GPU and allocates, so never under
@@ -2847,6 +2888,9 @@ private:
     // waking it in `round`, else a pass; true when one is owed. A failure is logged and
     // leaves them as they were. Never under m_stateMutex, which it takes. Caller must hold m_gpuMutex.
     bool fitSceneCanvasesLocked(SceneSession& session, ClockRound& round);
+    // SceneRenderer::moveCanvases(), a failure only logged, a GPU fault too: the scene draws as before. Caller must hold
+    // m_gpuMutex and not m_stateMutex.
+    bool moveSceneCanvasesLocked(SceneSession& session) noexcept;
 
     // advanceVideo() for scenes: runs each session's clock while one of its screens moves, its scripts as often as
     // the highest of those screens' frame-rate caps, draws each

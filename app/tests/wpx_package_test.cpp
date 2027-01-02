@@ -18,6 +18,7 @@
 #include <QDir>
 #include <QFile>
 #include <QImageReader>
+#include <QQuickTextureFactory>
 #include <QRandomGenerator>
 #include <QScopeGuard>
 #include <QTemporaryDir>
@@ -32,6 +33,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <memory>
 #include <thread>
 
 #include <csignal>
@@ -67,6 +69,11 @@ QByteArray edited(const std::function<void(OrderedJson&)>& change) {
     OrderedJson json = planManifest();
     change(json);
     return jsonBytes(json);
+}
+
+// What the provider answers QML with for `id`; null is how QML learns that there is no picture.
+std::unique_ptr<QQuickTextureFactory> provided(const QString& id, QSize* size, QSize box = {}) {
+    return std::unique_ptr<QQuickTextureFactory>(PreviewImageProvider().requestTexture(id, size, box));
 }
 
 // runBounded (wpx_fixtures.h) catches this file's throws too.
@@ -1516,18 +1523,20 @@ void containment(const QString& root) {
         }
 
         // GOAL: S15.68 -- the preview provider reads a folder's preview through the same check: a
-        //       preview linked outside the folder is not read, and gives no image.
+        //       preview linked outside the folder is not read, and gives no image: null, not an empty one,
+        //       which a tile would show as a loaded picture (P4.760).
         // CONTROL: the RESOLVE_BENEATH and startsWith mutations above -> red, "S15.68 (with
         //       openat2): reading abspreview's preview.png gave 111 byte(s), and the provider an
-        //       image", and for the startsWith one the same in the refused passes; restored.
+        //       image", and for the startsWith one the same in the refused passes; restored. app/library/preview_image_provider.cpp
+        //       requestTexture() without `still.isNull() ? nullptr :` -> red, "... and the provider an
+        //       image" in every pass (control_batch.sh 2027-01-01, T90a), restored.
         const auto entry = readWallpaperEntry(at("abspreview"), QStringLiteral("preview.png"), kMaxPreviewBytes);
-        PreviewImageProvider provider;
         QSize size;
-        const QImage image = provider.requestImage(previewImageId(at("abspreview"), QStringLiteral("preview.png"), FileStamp{1, 2, 3, 4}), &size, QSize());
-        expect(!entry && entry.error() == u"preview.png leads outside the wallpaper's folder." && image.isNull(),
+        const auto served = provided(previewImageId(at("abspreview"), QStringLiteral("preview.png"), FileStamp{1, 2, 3, 4}), &size);
+        expect(!entry && entry.error() == u"preview.png leads outside the wallpaper's folder." && served == nullptr,
                QStringLiteral("S15.68 (%1): reading abspreview's preview.png gave %2, and the provider %3")
                    .arg(how, entry ? QStringLiteral("%1 byte(s)").arg(entry->size()) : entry.error(),
-                        image.isNull() ? QStringLiteral("no image") : QStringLiteral("an image")));
+                        served == nullptr ? QStringLiteral("no image") : QStringLiteral("an image")));
         const int asked = takeOpenat2Calls();
         expect(asked >= 10, QStringLiteral("S15.68 (%1): openat2 was asked %2 time(s) for ten reads").arg(how).arg(asked));
     }
@@ -1567,7 +1576,6 @@ void turnedPreview(const QString& root) {
         harnessFailure("S15.51: a JPEG turned by its EXIF orientation could not be built");
         return;
     }
-    PreviewImageProvider provider;
     const QString id = previewImageId(folder, QStringLiteral("turned.jpg"), FileStamp{1, 2, 3, 4});
     // GOAL: S15.51 -- a preview turned 90 degrees by its EXIF orientation is reported at its shown
     //       size (300x400, not the stored 400x300) and decoded covering the requested box in that
@@ -1581,9 +1589,9 @@ void turnedPreview(const QString& root) {
     //       `reader.setScaledSize(turned ? target.transposed() : target);` made
     //       `reader.setScaledSize(target);` -> red, "... gave 213x160"; restored.
     QSize reported;
-    const QImage cover = provider.requestImage(id, &reported, QSize(160, 90));
+    const QImage cover = previewStill(id, QSize(160, 90), &reported);
     QSize bigReported;
-    const QImage big = provider.requestImage(id, &bigReported, QSize(4000, 4000));
+    const QImage big = previewStill(id, QSize(4000, 4000), &bigReported);
     expect(cover.size() == QSize(160, 213) && reported == QSize(300, 400) && big.size() == QSize(300, 400),
            QStringLiteral("S15.51: a 160x90 request gave %1x%2, reported %3x%4; a 4000x4000 request gave %5x%6")
                .arg(cover.width()).arg(cover.height()).arg(reported.width()).arg(reported.height()).arg(big.width()).arg(big.height()));
@@ -1675,8 +1683,8 @@ void previewAddresses(const QString& root) {
            QStringLiteral("S15.45: a broken wallpaper has a preview address (usable %1, \"%2\")").arg(broken.usable()).arg(broken.previewSource().toString()));
 
     // GOAL: S15.45 -- the provider decodes a folder's preview scaled down to cover the requested box
-    //       and never enlarges it; it reports the full size, and an address it cannot serve gives a
-    //       null image.
+    //       and never enlarges it; it reports the full size, and an address it cannot serve gives no
+    //       image: null, not an empty one, which a tile would show as a loaded picture (P4.760).
     // WHY-THIS-SHAPE: a square 100x100 box against a 16:9 image separates "cover" (178x100) from
     //       "fit" (100x56); a 4000x4000 request checks the no-enlarge rule.
     // CONTROL: app/library/preview_image_provider.cpp, `Qt::KeepAspectRatioByExpanding` made
@@ -1684,13 +1692,13 @@ void previewAddresses(const QString& root) {
     //       full.width())` made `if (true)` -> red, "a 4000x4000 request gave 7111x4000"; the
     //       width-only box's height made `box.width()` -> red, "a width-only 320 request gave 568x320";
     //       a failed read made to return a 1x1 image -> red, "an address the provider cannot serve
-    //       gave an image"; restored, green each time.
-    PreviewImageProvider provider;
+    //       gave an image", and so with requestTexture()'s `still.isNull() ? nullptr :` removed
+    //       (control_batch.sh 2027-01-01, T90a); restored, green each time.
     const QString id = readWallpaperFolder(path).previewSource().toString(QUrl::RemoveScheme | QUrl::RemoveAuthority).mid(1);
     const auto request = [&](QSize box) {
         QSize size;
-        const QImage image = provider.requestImage(id, &size, box);
-        return std::pair{image.size(), size};
+        const auto served = provided(id, &size, box);
+        return std::pair{served ? served->textureSize() : QSize(), size};
     };
     const auto [cover, fullSize] = request(QSize(100, 100));
     // QSize::scaled truncates, so the covering width is 177 or 178 depending on Qt's rounding.
@@ -1702,8 +1710,8 @@ void previewAddresses(const QString& root) {
     const auto [width, widthFull] = request(QSize(320, 0));
     expect(width == QSize(320, 180), QStringLiteral("S15.45: a width-only 320 request gave %1x%2").arg(width.width()).arg(width.height()));
     QSize none;
-    expect(provider.requestImage(QStringLiteral("garbage"), &none, QSize()).isNull() &&
-               provider.requestImage(previewImageId(root + QStringLiteral("/absent"), QStringLiteral("preview.png"), stamp), &none, QSize()).isNull(),
+    expect(provided(QStringLiteral("garbage"), &none) == nullptr &&
+               provided(previewImageId(root + QStringLiteral("/absent"), QStringLiteral("preview.png"), stamp), &none) == nullptr,
            QStringLiteral("S15.45: an address the provider cannot serve gave an image"));
 }
 

@@ -99,6 +99,10 @@ constexpr int kNoReplyTimeout = std::numeric_limits<int>::max();
 // reached: QtDBus's default call timeout, the patience every other call on this bus gets.
 constexpr int kFetchPatienceMs = 25000;
 
+// How long after the last picture the imports of the ones before it are kept for the next. Longer than between the
+// changes of a clock that shows seconds.
+constexpr int kStandsStillMs = 5000;
+
 // Every item of this process, whichever screen it shows. GUI thread.
 std::vector<WallpaperXItem*> g_items;
 
@@ -887,7 +891,7 @@ void releaseClaim(const BufferClaims::Claim& claim) noexcept {
     } catch (...) {
         // A release that never reaches the daemon costs the daemon an image until this process
         // leaves the bus: nothing is ever taken back from a consumer, so no claim expires on its
-        // own. The ring is sized to survive one such consumer, not a stream of them.
+        // own. The ring is made deep enough to survive one such consumer, not a stream of them.
     }
 }
 
@@ -1055,9 +1059,14 @@ ImportKey importKeyFor(const BufferClaims::Claim& claim, const FrameImport::Requ
                      request.drmFormat,  request.drmModifier, request.handleType};
 }
 
-// Imports one item keeps: the daemon's own ring depth, shared rather than restated, because a
+// Imports one item keeps: the deepest the daemon's ring gets, shared rather than restated, because a
 // cache shallower than the ring is refilled every time the ring comes round and nothing says so.
 constexpr std::size_t kMaxImports = kTargetDepth;
+
+// Pictures in a row drawn from other imports before one is taken for that of an image the daemon has let
+// go of. Its ring goes round, so an image it still has comes back sooner, but for one another consumer
+// keeps, which costs an import more once that is given back.
+constexpr std::size_t kPassedOver = 4 * kMaxImports;
 
 // Hand-overs that may fail in a row before the desktop stops showing the last picture that worked
 // and says why. An eighth of a second of video: past any blip, and short enough that a wallpaper
@@ -1096,19 +1105,21 @@ public:
     // die together, so neither can outlive the other.
     class Import {
     public:
-        Import(const ImportKey& image, const FrameImport::Result& result, QSGTexture* wrapper)
-            : m_key(image), m_imported(result), m_texture(wrapper) {}
+        Import(const ImportKey& image, const FrameImport::Result& result, QSGTexture* wrapper, quint64 picture)
+            : m_key(image), m_imported(result), m_texture(wrapper), m_lastPicture(picture) {}
         ~Import() { free(); }
         Import(Import&& other) noexcept
             : m_key(other.m_key),
               m_imported(std::move(other.m_imported)),
-              m_texture(std::exchange(other.m_texture, nullptr)) {}
+              m_texture(std::exchange(other.m_texture, nullptr)),
+              m_lastPicture(other.m_lastPicture) {}
         Import& operator=(Import&& other) noexcept {
             if (this != &other) {
                 free();
                 m_key = other.m_key;
                 m_imported = std::move(other.m_imported);
                 m_texture = std::exchange(other.m_texture, nullptr);
+                m_lastPicture = other.m_lastPicture;
             }
             return *this;
         }
@@ -1119,6 +1130,9 @@ public:
         QSGTexture* texture() const { return m_texture; }
         // The GL name the daemon's acquire must be waited on against.
         unsigned int name() const { return m_imported.texture; }
+        // The node's picture this was last drawn for, or taken in at.
+        quint64 lastPicture() const { return m_lastPicture; }
+        void drawnFor(quint64 picture) { m_lastPicture = picture; }
 
     private:
         // The import goes before the wrapper, never after: from outside this plugin the scene
@@ -1135,6 +1149,7 @@ public:
         ImportKey m_key;
         FrameImport::Result m_imported;
         QSGTexture* m_texture = nullptr;
+        quint64 m_lastPicture = 0;
     };
 
     FrameNode() {
@@ -1171,7 +1186,7 @@ public:
     // straight away, because a picture whose hand-over then fails is never presented and the bound
     // would otherwise be enforced only by the pictures that succeed.
     void adopt(const ImportKey& key, const FrameImport::Result& imported, QSGTexture* texture) {
-        m_imports.emplace(m_imports.begin(), key, imported, texture);
+        m_imports.emplace(m_imports.begin(), key, imported, texture, m_pictures);
         forgetUnusable();
     }
 
@@ -1192,6 +1207,7 @@ public:
             return;
         }
         std::rotate(m_imports.begin(), shown, shown + 1);
+        m_imports.front().drawnFor(++m_pictures);
         setTexture(m_imports.front().texture());
         markDirty(QSGNode::DirtyMaterial);
 
@@ -1218,8 +1234,10 @@ private:
     // Drops every import that is neither on the screen, nor the one just taken in, nor one a later
     // hand-over could still name -- an image of the ring being drawn from. Left to the count alone, a
     // gone daemon's or monitor's imports would drain one per picture, which for a still wallpaper is
-    // never. A second entry under the front's key goes too: one lookup could not tell them apart. The
-    // count is the backstop for a ring rebuilt with only new ids, walked from the least recently drawn.
+    // never. A second entry under the front's key goes too: one lookup could not tell them apart. And one
+    // no picture has come in for kPassedOver: the ring is shallower again, and the import would keep the
+    // image it no longer has. The count is the backstop for a ring rebuilt with only new ids, walked from
+    // the least recently drawn.
     void forgetUnusable() {
         const ImportKey current = m_imports.front().key();
         for (std::size_t at = m_imports.size(); at > 1; --at) {
@@ -1227,13 +1245,16 @@ private:
             const Import& import = m_imports[index];
             if (isDrawn(import)) continue;
             const bool nameable = import.key() != current && import.key().sameRingAs(current);
-            if (nameable && index < kMaxImports) continue;
+            const bool passedOver = m_pictures - import.lastPicture() > kPassedOver;
+            if (nameable && !passedOver && index < kMaxImports) continue;
             m_imports.erase(m_imports.begin() + static_cast<std::ptrdiff_t>(index));
         }
     }
 
     // Most recently sampled first.
     std::vector<Import> m_imports;
+    // Drawn by this node so far.
+    quint64 m_pictures = 0;
     // The hold on the picture the node is sampling, and the set that says whether it is still this
     // node's to give back.
     std::shared_ptr<ClaimSet> m_claims;
@@ -1303,6 +1324,16 @@ WallpaperXItem::WallpaperXItem(QQuickItem* parent)
     });
     m_pointerTimer.setSingleShot(true);
     connect(&m_pointerTimer, &QTimer::timeout, this, &WallpaperXItem::sendPointer);
+    m_standsStillTimer.setSingleShot(true);
+    m_standsStillTimer.setInterval(kStandsStillMs);
+    connect(&m_standsStillTimer, &QTimer::timeout, this, [this] {
+        // The reply may be drawn from one of them.
+        if (m_fetch == Fetch::Asking) {
+            m_standsStillTimer.start();
+            return;
+        }
+        forgetStaleImports();
+    });
     g_items.push_back(this);
     if (auto* gui = qobject_cast<QGuiApplication*>(QCoreApplication::instance())) {
         connect(gui, &QGuiApplication::focusWindowChanged, this, &WallpaperXItem::updateShellFocus);
@@ -1440,11 +1471,7 @@ void WallpaperXItem::setStopped(bool stopped) {
     if (m_stopped == stopped) return;
     m_stopped = stopped;
     if (stopped) {
-        {
-            std::lock_guard<std::mutex> lock(m_importedMutex);
-            if (m_nodeRequest == NodeRequest::None) m_nodeRequest = NodeRequest::ForgetStaleImports;
-        }
-        update();
+        forgetStaleImports();
         // The compositor asks a window on a sleeping display for no pictures, so the pass above would wait for it
         // to wake, and hold the memory until then. Grabbing the window runs one now; its picture is not wanted.
         if (QQuickWindow* host = window(); host != nullptr && m_onScreen && displayAsleep()) host->grabWindow();
@@ -1901,6 +1928,7 @@ void WallpaperXItem::discardHeldFrame(Undrawn undrawn) {
         // -- an image already given back must still stop being shown.
         if (m_fetch != Fetch::Asking && m_nodeRequest == NodeRequest::None) {
             m_nodeRequest = NodeRequest::ForgetStaleImports;
+            m_knownImports.clear();
         }
     }
 }
@@ -2107,6 +2135,16 @@ std::vector<quint64> WallpaperXItem::importsToDeclare(const BufferClaims::Daemon
     return declared;
 }
 
+void WallpaperXItem::forgetStaleImports() {
+    {
+        std::lock_guard<std::mutex> lock(m_importedMutex);
+        if (m_nodeRequest == NodeRequest::None) m_nodeRequest = NodeRequest::ForgetStaleImports;
+        // A fetch before the pass that frees them names none, and is sent the memory; the pass lists what is left.
+        m_knownImports.clear();
+    }
+    update();
+}
+
 bool WallpaperXItem::marksMovedSince(quint64 epoch) {
     std::lock_guard<std::mutex> lock(m_importedMutex);
     return m_generationEpoch != epoch;
@@ -2237,11 +2275,7 @@ void WallpaperXItem::fetchFrame(quint64 generation) {
         // The forget the change of daemon or monitor left to this reply, now that it is in:
         // after its picture, which the pass draws first.
         if (marksMovedSince(epoch)) {
-            {
-                std::lock_guard<std::mutex> lock(m_importedMutex);
-                if (m_nodeRequest == NodeRequest::None) m_nodeRequest = NodeRequest::ForgetStaleImports;
-            }
-            update();
+            forgetStaleImports();
         }
         if (backOff) {
             const int delay = doubledWait(kRefusedRetryMs, m_descriptorRefusals++, kRefusedRetryMaxMs);
@@ -2630,6 +2664,7 @@ void WallpaperXItem::takeFrameReply(int monitorId, const QDBusMessage& call, con
     superseded.reset();
     setFetchReason(QString());
     update();
+    m_standsStillTimer.start();
     // A hand-over is what makes "is this desktop drawing what I give it" a question with an answer.
     armPaintWatch();
 }

@@ -29,7 +29,8 @@
 // than the layer's own size, which one kept from frame to frame always has; the effects' shaders are
 // told its size in the layer's own units all the same, so an offset they work out from it is the
 // same distance on the layer at any size. The canvases are reused from layer to layer: their memory
-// is one block, sized for the layer that needs most, which every layer's canvases take in turn; only
+// is one block, sized for the layer that needs most, which every layer's canvases take in turn, and those of
+// every renderer given the same SceneSharing, no two of which may therefore be drawn at once on the GPU; only
 // a canvas an effect keeps from frame to frame has its own,
 // which moves on once for each new scene time drawn, whatever the view, and starts again from clear when
 // a text layer's words change its size. So a renderer that
@@ -68,6 +69,7 @@
 #include "daemon/we_compat/puppet_swing.h"
 #include "daemon/we_compat/texture_plan.h"
 #include "daemon/we_scripts/scene_scripts.h"
+#include "scene_sharing.h"
 #include "scene_sounds.h"
 #include "scene_video.h"
 #include "we_project.h"
@@ -133,6 +135,9 @@ struct SceneMemory {
     // The item's compressed copies, which its package's pictures are held as where one fits and the device
     // samples block formats; read during construction only. Null: every picture as it is.
     const PictureCopies* copies = nullptr;
+    // What it has in common with the other renderers of the device that are given the same. Null: nothing. The limit counts all it
+    // uses, shared or not.
+    std::shared_ptr<SceneSharing> sharing;
 };
 
 // The scene does not fit its SceneMemory, whatever is made smaller.
@@ -470,6 +475,13 @@ public:
     // kept views came to ask another: how long the size has stood still. Nothing while it has nothing to do.
     std::optional<std::chrono::steady_clock::time_point> unfittedSince() const;
 
+    // When the canvases are to be made again, as they are, in the memory the other renderers' lie in (ScratchMemory): moveCanvases(). Nothing
+    // while they lie there.
+    std::optional<std::chrono::steady_clock::time_point> canvasMoveDue();
+    // That, due yet or not. Allocates, never waits: what they lay in is held with what else was replaced, until the GPU is done with it. No
+    // frame looks different for it. False where there is nothing to do or no memory for it; throws as fitExactly() does.
+    bool moveCanvases();
+
     // Builds what a record() onto a target of this size would, with the placement and time as place() and
     // setTime() left them, unless it is there already. First the effects' canvases not kept from frame to
     // frame are made larger, with some headroom over what is asked (construction's first set has none),
@@ -670,8 +682,10 @@ private:
     // size; each of `texts` put in place of the m_texts entry paired with it; and every view given
     // descriptor sets naming them. The old ones go to m_retired. A throw leaves all as it was.
     void remake(const CanvasSizes& sizes);
-    // `albums`, null for leaving them, become m_albums; those of the old ones not among them are retired.
-    void remake(const CanvasSizes& sizes, std::vector<std::pair<std::size_t, TextImage>>& texts, std::array<AlbumImage, 2>* albums = nullptr);
+    // `albums`, null for leaving them, become m_albums; those of the old ones not among them are retired. `move`: `sizes` being those
+    // they have, those not kept are made again all the same, in the best memory for them or not at all.
+    void remake(const CanvasSizes& sizes, std::vector<std::pair<std::size_t, TextImage>>& texts, std::array<AlbumImage, 2>* albums = nullptr,
+                bool move = false);
     // The text layer's picture step (sixteenths of a doubling, rounded up) for views needing `scale`, where
     // pose() left it, and for those that read it needing `read` pixels a unit of its own.
     std::int16_t textStep(const TextLayer& text, Scale scale, double read = 0) const;
@@ -718,8 +732,9 @@ private:
     // What m_retired holds that the GPU has finished with.
     void freeRetired() noexcept;
     void releaseRetired(Retired& retired) noexcept;
-    // The images of those not kept into `memory`, at the sizes they hold; the block's size.
-    VkDeviceSize makeSharedCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory);
+    // The images of those not kept into `memory`, taken in place of m_canvasMemory, at the sizes they hold; what they ask of it. `move`: as
+    // remake().
+    VkDeviceSize makeSharedCanvases(std::vector<Canvas>& canvases, ScratchMemory::Share& memory, bool move = false);
     // Every one of the framing's sets, with the canvases as they are now.
     void writeSets(Framing& framing);
     Moment now() const { return {m_settings, m_seconds}; }
@@ -861,7 +876,7 @@ private:
     Onto ontoGroup(std::size_t surface) const;
     void fillUniforms(const Region* region, const OffscreenTarget& target, std::uint8_t* blocks) const;
     void releaseFraming(Framing& framing) noexcept;
-    void releaseCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory) noexcept;
+    void releaseCanvases(std::vector<Canvas>& canvases, ScratchMemory::Share& memory) noexcept;
     void releaseObjects() noexcept;
 
     // What toTell() goes by, defined in the .cpp.
@@ -1012,8 +1027,10 @@ private:
     static constexpr double kUntried = -std::numeric_limits<double>::infinity();
     std::optional<double> m_textShortAt;
     std::vector<Canvas> m_canvases;
-    // The block the canvases not kept are bound into, overlapping from layer to layer (layOut()).
-    AllocatedMemory m_canvasMemory;
+    // Never null but in one with no device.
+    std::shared_ptr<SceneSharing> m_sharing;
+    // What the canvases not kept are bound into, overlapping from layer to layer (layOut()), and with those of the other renderers.
+    ScratchMemory::Share m_canvasMemory;
     std::uint64_t m_canvasBytes = 0;
     // What the canvases not kept were last made for, as View::canvasScale, as far as the room
     // left allowed; a text layer's, or one's that is read, may be smaller (textCanvasSizes()).

@@ -27,6 +27,8 @@ struct AllocatedBuffer {
 // Device memory the caller binds its own images into, several overlapping where they take turns.
 struct AllocatedMemory {
     VmaAllocation allocation = nullptr;
+    // Its index among the device's memory types.
+    uint32_t type = 0;
 };
 
 struct AllocatedImage {
@@ -142,6 +144,8 @@ public:
     AllocatedMemory allocateMemory(const VkMemoryRequirements& requirements, const char* debugName = nullptr);
     void bindImage(const AllocatedMemory& memory, VkImage image, VkDeviceSize offset);
     void freeMemory(AllocatedMemory& memory);
+    // By all of the above together.
+    VkDeviceSize held() const;
     VkDeviceMemory imageDeviceMemory(const AllocatedImage& image) const;
     VkDeviceSize imageAllocationSize(const AllocatedImage& image) const;
 
