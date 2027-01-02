@@ -17,7 +17,11 @@
 //                         a u32 length and its bytes, or nothing for None); u32 things that play otherwise than before, each a u32
 //                         place among them and its Playback (playback.h) as a u8, kScriptRun*, and three f64; u32 particle layers that run otherwise,
 //                         each a u32 place among them and its ParticleRun (particle_motion.h) as a u8 and two u64; u32 sound layers asked for something
-//                         else, each a u32 place among them and its SoundRun (scene_values.h) as a u8 and a u64; u32 notes, each a u8
+//                         else, each a u32 place among them and its SoundRun (scene_values.h) as a u8 and a u64; u32 bones
+//                         scripts set for the frame, by layer and bone, each the layer's u32 place in the scene, a u32 bone, a u8, 1 for a place in the scene
+//                         and 0 for one in its parent's space, and the three first rows of that place as a matrix, twelve f64 by column; u32 resets
+//                         and pushes of bones' physics, in the order scripts asked for them, each the same two places, a u8, 1 for a reset and 0 for a push,
+//                         and two f64 vectors of three, units and radians a second: how a push goes, and 0 and not read for a reset; u32 notes, each a u8
 //                         ScriptNoteKind, a i32 script or -1 and text; u32 members asked for that are not there or do nothing, each a
 //                         i32 script, a u8 ScriptObject and the member's name as text; u32 changes of what localStorage holds, each a
 //                         u8 ScriptLocation, the name as text and a u8, 1 with the value's JSON as text after it or 0 for one taken out
@@ -65,6 +69,8 @@ inline constexpr std::size_t kMaxScriptTextBytes = 64u << 10;
 inline constexpr std::size_t kMaxScriptNoteBytes = 512;
 // The name of a member a process tells of; how many it tells of is MembersTold's (script_members.h).
 inline constexpr std::size_t kMaxScriptMemberBytes = 64;
+// The most a number of what scripts set of a bone may be, either way.
+inline constexpr double kMaxScriptBoneNumber = 1e9;
 // What scripts may say to the console, of one process.
 inline constexpr int kMaxScriptConsoleLines = 20;
 

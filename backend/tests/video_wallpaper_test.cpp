@@ -14275,7 +14275,7 @@ void runSceneScriptShortChecks(const WallpaperManager::Config& base) {
     //       backend/daemon/wallpaper_manager_scenes.cpp runSceneScriptsLocked() with its guard throwing the shortage on (s_log)
     //       -> "no memory for a log line of a script costs ..."; its guard writing nothing (s_words) -> "what a script says is
     //       logged ..."; backend/daemon/we_scripts/scene_scripts.cpp noteAsked() with its guard throwing on (s_asked) -> "no
-    //       memory to note what a script asks for costs ...".
+    //       memory to note what a script asks for costs ...". s_log and s_words again 2027-01-01, T93c, Lavapipe.
     // COVERAGE-ASSERT: a run in which no such allocation failed is a failure.
     struct Short {
         std::string words;

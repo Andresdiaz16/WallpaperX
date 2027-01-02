@@ -1852,6 +1852,8 @@ std::string_view kindName(NotDrawn::Kind kind)
         return "moved";
     case NotDrawn::Kind::Swinging:
         return "swinging";
+    case NotDrawn::Kind::Reaching:
+        return "reaching";
     case NotDrawn::Kind::EffectsReach:
         return "effects-reach";
     case NotDrawn::Kind::Video:
@@ -1906,7 +1908,7 @@ namespace {
 // The places of partlySupported()'s sentence, in its order: what is not drawn yet, then from Reach on
 // what stays otherwise than its author made it, each a clause of its own. Rearranged ends the first, as its words have a comma.
 enum class Part {
-    Effects, Scripts, SoundReactive, Clicks, Text, Spacing, TextLook, Dates, Tilted, Particles, SoundPlace, Puppet, Swinging, Mesh, Layer, Video,
+    Effects, Scripts, SoundReactive, Clicks, Text, Spacing, TextLook, Dates, Tilted, Particles, SoundPlace, Puppet, Swinging, Reaching, Mesh, Layer, Video,
     CameraShake, CameraView, Unknown, Rearranged,
     Reach, Sound, SoundsMany, VideoStill, LeftOut, Stopped, Fonts
 };
@@ -1968,6 +1970,8 @@ Part partOf(NotDrawn::Kind kind)
         return Part::Rearranged;
     case Swinging:
         return Part::Swinging;
+    case Reaching:
+        return Part::Reaching;
     case EffectsReach:
         return Part::Reach;
     case Video:
@@ -2035,6 +2039,7 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
         case Part::Clicks: return "how some parts take clicks";
         case Part::Tilted: return "tilted layers";
         case Part::Swinging: return "swinging hair and clothes";
+        case Part::Reaching: return "how characters reach for and hold things";
         case Part::Video: return "videos inside the scene";
         case Part::CameraShake: return "camera shake";
         case Part::CameraView: return "its own camera view";

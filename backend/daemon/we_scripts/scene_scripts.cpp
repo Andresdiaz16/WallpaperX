@@ -45,6 +45,12 @@ static_assert(kMaxScriptTextBytes == kMaxTextBytes);
 
 constexpr double kDegrees = 180.0 / std::numbers::pi;
 
+// What a place is without its last row, by column.
+std::array<double, 12> rowsOf(const PuppetMatrix& m)
+{
+    return {m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10], m[12], m[13], m[14]};
+}
+
 // The script of a field, and the settings written with it: the outermost, which is the one whose word is last.
 template <class T> std::pair<std::string, std::string> scriptOf(const Field<T>& field)
 {
@@ -190,8 +196,10 @@ std::string endedHow(int status)
     return std::format("ended with exit status {}", WEXITSTATUS(status));
 }
 
+} // namespace
+
 // Reads an answer's fields in turn, in this machine's order; false for one that is not there.
-class Reader {
+class SceneScripts::Reader {
 public:
     explicit Reader(std::string_view bytes) : m_cursor(bytes) {}
     template <class T> bool number(T& into)
@@ -213,8 +221,6 @@ public:
 private:
     ByteCursor m_cursor;
 };
-
-} // namespace
 
 // ---- the scene, as scripts see it --------------------------------------------------------------------
 
@@ -382,6 +388,14 @@ std::string SceneScripts::layersJson(const Scene& scene) const
             layer["size"] = *size;
             layer["corner"] = cornerOf(look->alignment, *size);
         }
+        if (const auto puppet = m_skeletons.find(i); puppet != m_skeletons.end()) {
+            const Setup::Skeleton& skeleton = m_setup.skeletons[puppet->second.of];
+            layer["middle"] = skeleton.middle;
+            Json& bones = layer["bones"] = Json::array();
+            for (const Setup::Skeleton::Bone& bone : skeleton.bones) {
+                bones.push_back(Json::array({bone.name, bone.parent ? std::int64_t(*bone.parent) : -1, rowsOf(bone.place), bone.box ? Json(*bone.box) : Json()}));
+            }
+        }
         if (const auto sheet = m_sheetRuns.find(i); sheet != m_sheetRuns.end()) layer["run"] = sheet->second;
         if (const auto video = m_videoRuns.find(i); video != m_videoRuns.end()) layer["video"] = video->second;
     }
@@ -458,6 +472,7 @@ SceneScripts::SceneScripts(const Scene& scene, std::span<const Setting> settings
         m_systemOf.emplace(object.id, m_systems.size());
         m_systems.push_back({.object = object.id});
     }
+    for (std::size_t i = 0; i < m_setup.skeletons.size(); ++i) m_skeletons[m_setup.skeletons[i].layer].of = i;
     m_layers = layersJson(scene);
     eachField(scene, [&]<class T>(const ScriptTarget& target, const wallpaperx::we::Field<T>& written) {
         const std::optional<std::size_t> run = runs[m_fields.size()];
@@ -478,6 +493,11 @@ SceneScripts::SceneScripts(const Scene& scene, std::span<const Setting> settings
         }
         m_fields.push_back(std::move(field));
     });
+    for (std::size_t i = 0; i < m_targets.size(); ++i) {
+        const ScriptTarget& target = m_targets[i];
+        if (target.owner != Owner::AnimationLayer || target.name != "visible" || !m_puppetRuns.contains({target.object, target.item})) continue;
+        if (const auto puppet = m_skeletons.find(target.object); puppet != m_skeletons.end()) puppet->second.shows.push_back(i);
+    }
     findListeners();
 }
 
@@ -688,9 +708,18 @@ void SceneScripts::noteAsked(std::size_t target, ScriptObject object, std::strin
     }
 }
 
+void SceneScripts::letBonesGo()
+{
+    for (auto& [object, puppet] : m_skeletons) {
+        if (puppet.asked.sets.empty() && puppet.asked.resets.empty() && puppet.asked.pushes.empty()) continue;
+        puppet.asked = {.moved = ++m_revision};
+    }
+}
+
 void SceneScripts::giveUp()
 {
     m_ended = true;
+    letBonesGo();
     for (Field& field : m_fields) {
         if (!field.constant) give(field, std::nullopt);
     }
@@ -763,6 +792,7 @@ void SceneScripts::lose(std::string_view why)
     for (Field& field : m_fields) {
         if (field.run) field.baseUntil = 0;
     }
+    letBonesGo();
     for (System& system : m_systems) {
         system.toldFinished = false;
         if (!std::exchange(system.said.run.playing, true)) system.said.moved = ++m_revision;
@@ -885,6 +915,51 @@ std::string SceneScripts::withBoxes(std::string message)
     }
     if (boxes.empty()) return message;
     return withMember("boxes", boxes, message);
+}
+
+ScriptBones* SceneScripts::bones(std::size_t object)
+{
+    const auto found = m_skeletons.find(object);
+    return found == m_skeletons.end() ? nullptr : &found->second.asked;
+}
+
+void SceneScripts::stands(std::size_t object, std::span<const PuppetMatrix> bones)
+{
+    Skeleton& puppet = m_skeletons.at(object);
+    if (std::ranges::equal(puppet.bones, bones)) return;
+    puppet.bones.assign(bones.begin(), bones.end());
+    puppet.told = false;
+}
+
+std::string SceneScripts::withBones(std::string message)
+{
+    Json told = Json::array();
+    for (auto& [object, puppet] : m_skeletons) {
+        // Another process is told them all.
+        if ((std::exchange(puppet.told, true) && m_started) || puppet.bones.empty()) continue;
+        Json bones = Json::array();
+        for (const PuppetMatrix& bone : puppet.bones) bones.push_back(rowsOf(bone));
+        told.push_back(Json::array({object, std::move(bones)}));
+    }
+    if (told.empty()) return message;
+    return withMember("bones", told, message);
+}
+
+void SceneScripts::pins(std::size_t object, const PuppetMatrix& point)
+{
+    Pin& pin = m_pins[object];
+    if (pin.point != point) pin = {point, false};
+}
+
+std::string SceneScripts::withPins(std::string message)
+{
+    Json told = Json::array();
+    for (auto& [object, pin] : m_pins) {
+        // Another process is told them all.
+        if (!std::exchange(pin.told, true) || !m_started) told.push_back(Json::array({object, rowsOf(pin.point)}));
+    }
+    if (told.empty()) return message;
+    return withMember("pins", told, message);
 }
 
 std::string SceneScripts::withStorage(std::string message)
@@ -1015,7 +1090,7 @@ std::string SceneScripts::startMessage(double seconds)
     // The layers are JSON already.
     std::string out = dumped(message);
     out.resize(out.size() - 2);
-    return withStorage(withBoxes(withSounds(withFinished(withPointer(withMedia(out + ",\"layers\":" + m_layers + "}}", seconds), seconds), seconds))));
+    return withStorage(withPins(withBones(withBoxes(withSounds(withFinished(withPointer(withMedia(out + ",\"layers\":" + m_layers + "}}", seconds), seconds), seconds))))));
 }
 
 std::string SceneScripts::changeMessage(double seconds)
@@ -1027,7 +1102,7 @@ std::string SceneScripts::changeMessage(double seconds)
     if (m_shownAnew) message["pictures"] = picturesTold();
     if (m_resized) message["screen"] = m_setup.screen;
     for (const std::size_t index : m_changedSettings) message["settings"][m_settings.at(index).name] = jsonOf(m_settings.at(index).value);
-    return withStorage(withBoxes(withSounds(withFinished(withPointer(withMedia(message.is_null() ? std::string() : dumped(message), seconds), seconds), seconds))));
+    return withStorage(withPins(withBones(withBoxes(withSounds(withFinished(withPointer(withMedia(message.is_null() ? std::string() : dumped(message), seconds), seconds), seconds))))));
 }
 
 void SceneScripts::ask(double seconds)
@@ -1113,6 +1188,61 @@ SceneScripts::Reply SceneScripts::receive(Clock::time_point deadline)
         // Whatever it answers, the reads above say what there is.
         (void)::poll(&event, 1, int(std::min<long long>(left, 60'000)));
     }
+}
+
+bool SceneScripts::takeBones(Reader& read)
+{
+    const auto numbers = [&read](std::span<double> into) {
+        return std::ranges::all_of(into, [&read](double& number) { return read.number(number) && std::abs(number) <= kMaxScriptBoneNumber; });
+    };
+    // Which puppet's, a bone it has, and the flag after them.
+    const auto next = [&](std::uint32_t& object, std::uint32_t& bone, std::uint8_t& flag) -> Skeleton* {
+        if (!read.number(object) || !read.number(bone) || !read.number(flag)) return nullptr;
+        const auto puppet = m_skeletons.find(object);
+        return puppet != m_skeletons.end() && bone < m_setup.skeletons[puppet->second.of].bones.size() ? &puppet->second : nullptr;
+    };
+    std::map<std::size_t, std::vector<ScriptBones::Set>> sets;
+    std::uint32_t count = 0, object = 0, bone = 0;
+    std::uint8_t flag = 0;
+    if (!read.number(count)) return false;
+    for (; count > 0; --count) {
+        std::array<double, 12> m{};
+        if (next(object, bone, flag) == nullptr || !numbers(m)) return false;
+        std::vector<ScriptBones::Set>& into = sets[object];
+        if (!into.empty() && into.back().bone >= bone) return false;
+        into.push_back({bone, flag != 0, {m[0], m[1], m[2], 0, m[3], m[4], m[5], 0, m[6], m[7], m[8], 0, m[9], m[10], m[11], 1}});
+    }
+    for (auto& [place, puppet] : m_skeletons) {
+        // Each frame's anew: what it does not say is its animation's again.
+        const auto found = sets.find(place);
+        std::vector<ScriptBones::Set> now = found == sets.end() ? std::vector<ScriptBones::Set>() : std::move(found->second);
+        if (now == puppet.asked.sets) continue;
+        puppet.asked.sets = std::move(now);
+        puppet.asked.moved = ++m_revision;
+    }
+    if (!read.number(count)) return false;
+    for (; count > 0; --count) {
+        std::array<double, 6> by{};
+        Skeleton* const puppet = next(object, bone, flag);
+        if (puppet == nullptr || !numbers(by)) return false;
+        const auto yieldsOf = [&bones = m_setup.skeletons[puppet->of].bones](std::size_t of) -> const PuppetSwing::Yields& { return bones[of].yields; };
+        const PuppetSwing::Yields& yields = yieldsOf(bone);
+        ScriptBones& asked = puppet->asked;
+        if (flag != 0) {
+            if (!yields.resetWith) continue;
+            std::erase_if(asked.pushes, [&](const auto& push) { return yieldsOf(push.first).resetWith == yields.resetWith; });
+            if (!std::ranges::contains(asked.resets, *yields.resetWith)) asked.resets.push_back(*yields.resetWith);
+        } else {
+            bool moves = yields.moves && (by[0] != 0 || by[1] != 0 || by[2] != 0);
+            for (std::size_t axis = 0; axis < 3; ++axis) moves = moves || (yields.turns[axis] && by[3 + axis] != 0);
+            const auto shown = [this](std::size_t field) { return std::get<bool>(m_fields[field].given.value.value_or(m_fields[field].base)); };
+            if (!moves || (yields.byAnimation && std::ranges::none_of(puppet->shows, shown))) continue;
+            ScriptBones::Push& push = asked.pushes[bone];
+            for (std::size_t axis = 0; axis < 3; ++axis) push.way[axis] += by[axis], push.turn[axis] += by[3 + axis];
+        }
+        asked.moved = ++m_revision;
+    }
+    return true;
 }
 
 bool SceneScripts::take(std::string_view answer)
@@ -1203,6 +1333,7 @@ bool SceneScripts::take(std::string_view answer)
         }
         sound.said = said;
     }
+    if (!takeBones(read)) return false;
     std::uint32_t notes = 0;
     if (!read.number(notes)) return false;
     for (; notes > 0; --notes) {

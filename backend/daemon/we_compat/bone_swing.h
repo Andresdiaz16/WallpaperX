@@ -62,6 +62,9 @@ struct BoneSettings {
     std::optional<BoneSwing> swing;
     // They ask for something that is not done, or not understood.
     bool leftOut = false;
+    // It is of a limb with inverse kinematics. No file seen has one, so neither what it reaches for nor whether its
+    // animations hold its movement already is known.
+    bool reaches = false;
 };
 
 // Every number read is finite and within what PuppetSwing holds steady at.

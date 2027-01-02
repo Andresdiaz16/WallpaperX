@@ -2863,10 +2863,10 @@ std::string puppetScene(const std::string& animationLayers, const std::string& m
 //       "FAIL: a turned bone moves the part it carries"; skin without PuppetBone::unbound (p_unbound) -> "FAIL: a puppet at
 //       rest is drawn as its picture"; posePuppet() reading its playhead stepped (p_stepped) -> "FAIL: a puppet between
 //       two keyframes is posed between them"; backend/daemon/we_compat/playback.h playhead() Continuous for every timing
-//       (p_ordinary) -> "FAIL: an ordinary keyframed layer beside a puppet holds its frame"; pose() pinning to the
+//       (p_ordinary) -> "FAIL: an ordinary keyframed layer beside a puppet holds its frame"; PuppetLayer::pinned() giving the
 //       attachment's place without its bone (p_pin, again 2026-12-27, T84) -> "FAIL: a layer pinned to a puppet's attachment follows the bone";
-//       posePuppet() giving bone 0 bone 1's skin (p_moveA) -> "FAIL: a turned bone leaves the part on its parent where it
-//       was".
+//       placeBones() giving bone 0 bone 1's skin (p_moveA) -> "FAIL: a turned bone leaves the part on its parent where it
+//       was". p_noanim, p_stepped, p_pin and p_moveA again 2027-01-01, T93c, Lavapipe.
 void puppetBending()
 {
     const float quarter = float(std::numbers::pi / 2);
@@ -3030,7 +3030,7 @@ void puppetTiming()
 //       whose bones hang at rest is due no frame for them" and "FAIL: a figure that has swung comes to rest and is due nothing", never (d_never) ->
 //       "FAIL: a figure whose bones swing is due its next frame at once"; swingPuppet() not telling hidden bones (d_unseen) -> 
 //       "FAIL: a figure hidden for long and turned meanwhile is shown hanging at rest"; puppetLayer() giving the motion to its layer as it is made (d_early) -> 
-//       "FAIL: a scene built again in mid-swing goes on swinging as if never built again".
+//       "FAIL: a scene built again in mid-swing goes on swinging as if never built again". All again 2027-01-01, T93c.
 Frame framesTo(Live& scene, double from, double until, double rate = 30);
 void puppetSwinging()
 {
@@ -9926,9 +9926,9 @@ std::string onInit(std::string_view body) { return std::format("export function 
 //       sentence in its fixed order, each thing once.
 // WHY-THIS-SHAPE: whole sentences, each from a scene that asks for that thing alone: a list given to partlySupported() by hand would pass with nothing noticed in the file, and a word looked for in the sentence would pass with others beside it, a code name among them.
 // CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsSaid: a row for each, "FAIL: told: <the row>". backend/daemon/we_compat/scene.cpp: the key taken from its table (a_spacing, a_tilt, a_shake, a_zoom, a_clamp, a_clicks, a_reach), a target's format not looked at (a_fine), two kinds not made one phrase (a_both, a_looks), the
-//       last part joined by a comma (a_join); backend/daemon/we_scripts/script_members.h: the row's said taken away (a_create, a_align, a_dates, a_bones, a_burst, a_event); backend/daemon/we_render/scene_renderer.cpp: a shown layer taken for hidden (a_setting), a script not taken to change it (a_script), the parents not
+//       last part joined by a comma (a_join); backend/daemon/we_scripts/script_members.h: the row's said taken away (a_create, a_align, a_dates, a_burst, a_event); backend/daemon/we_render/scene_renderer.cpp: a shown layer taken for hidden (a_setting), a script not taken to change it (a_script), the parents not
 //       asked for their tilt (a_parent), a shader's input not said (a_input), what a setting switches on left out (a_shakeset); backend/daemon/we_compat/puppet.cpp: what of a bone's swinging is not done not noted (a_swing).
-//       2026-12-30 (T89b): a_swing and a_shake again.
+//       2026-12-30 (T89b): a_swing and a_shake again. 2027-01-01 (T93a): backend/daemon/we_scripts/script_members.h, the row of blend shapes without its said (g_blend) -> "told: a puppet's blend shapes by a script" and "told: everything at once, much of it twice".
 //       2026-12-27 (T84): backend/daemon/we_compat/scene.cpp: an unknown anchor passed over (u_word) -> "told: text kept to a side nobody knows", "anchor" taken from the table (u_table) -> "told: text kept to a side that is no word", other words for the spacing (u_once) -> "told: everything at once, much of it twice"; a_setting and a_script again -> "told: spread text a setting shows", "... a script may show".
 //       2026-12-29 (T88a), backend/daemon/we_compat/scene.cpp: a text's unknown member noted for the log alone (g_unsaid) -> "told: a blur by a name nobody knows", what stands without its switch passed over in silence (g_loose) -> "told: an outline's width without its switch", other words for the looks (g_words) -> "told: an outline that is neither on nor off".
 void gapsSaid()
@@ -9963,14 +9963,14 @@ void gapsSaid()
         {{"pictures, and how others look", listOf({pictured(7, R"(, "clampuvs": false)"), pictured(1, "", "elsewhere")})}, "some pictures and how others look"},
         {{"how a date is written", pictured(1, byScript(onInit("new Date().toLocaleDateString('en-US', { era: 'long' });")))}, "how some dates are written"},
         {{"a layer that stops clicks", pictured(1, R"(, "disablepropagation": true)" + byScript("export function cursorClick(event) {}"))}, "how some parts take clicks"},
-        {{"a puppet's bones by a script", pictured(1, byScript(onInit("thisLayer.getBoneCount();")))}, "puppet animation"},
+        {{"a puppet's blend shapes by a script", pictured(1, byScript(onInit("thisLayer.getBlendShapeIndex('smile');")))}, "puppet animation"},
         {{"particles by a script", wayLayer(1, "parent", "50 25", R"(, "name": "burst")") + ", " + pictured(2, byScript(onInit("thisScene.getLayer('burst').instance.wobble = 1;"))), "", systems({{"parent", Sys{}}})}, "how some particles move"},
         {{"a function of an animation's events", pictured(1, byScript("export function animationEvent(event) {}"))}, "scripted parts"},
     };
     for (const auto& [asks, want] : rows) checkTold(asks, kNotYet + want);
     checkTold({"an effect that is to stay in its layer", pictured(1, R"(, "copybackground": false)" + withEffects(effected("invert"))), "", askingEffects()}, "partly supported: some effects reach further than they should");
 
-    const std::string many = onInit("thisScene.createLayer({ text: 'x' }); thisScene.createLayer({}); thisLayer.alignment = 'left'; thisLayer.getBoneCount(); thisLayer.getBoneIndex('x'); "
+    const std::string many = onInit("thisScene.createLayer({ text: 'x' }); thisScene.createLayer({}); thisLayer.alignment = 'left'; thisLayer.getBlendShapeIndex('smile'); thisLayer.getBlendShapeWeight(0); "
                                     "new Date().toLocaleDateString('en-US', { era: 'long' }); thisScene.camerashake = true;") + "\nexport function cursorClick(event) {}";
     const std::string looks = kTiltedPicture + R"(, "clampuvs": false, "copybackground": false, "disablepropagation": true)" + withEffects(listOf({effected("daytime"), effected("fine")}));
     checkTold({"everything at once, much of it twice", listOf({pictured(1, looks + byScript(many)), pictured(4, looks), worded(2, kAtUnknown + kSpread), worded(5, kAtUnknown + kSpread), pictured(3, "", "puppet")}), kShakes + R"(, "zoom": 2)", joined({askingEffects(), bones})},
@@ -9984,6 +9984,7 @@ void gapsSaid()
 //       s_effectset, s_reachoff), any layer tilting (s_flat), what a setting switches off told all the same (s_shakeset), clicks without a script (s_clicks); backend/daemon/we_compat/scene.cpp: how it would shake for shaking, whether it does not asked (s_shake), the keys of a picture and of words
 //       asked of what has neither (s_words, s_path, s_dots); backend/daemon/we_compat/unmet_said.cpp: a layer without effects told of (s_noreach), a turn in its plane taken for a tilt (s_plane).
 //       2026-12-26 (T78a): backend/daemon/we_scripts/script_library.js, getVideoTexture() always told as missing -> "told: a picture whose script asks for its video".
+//       2027-01-01 (T93a): the same file, getBoneCount() told as missing, with a row for it in backend/daemon/we_scripts/script_members.h (g_bones) -> "told: a puppet whose script asks for its bones".
 //       2026-12-27 (T84): backend/daemon/we_compat/scene.cpp: an anchor that is known told all the same (u_all) -> "told: text kept to each side", "none" too (u_none) -> "told: text kept to nothing"; s_hidden, s_group and s_setting again. 2026-12-28 (T87): s_group again. 2026-12-30 (T89b): s_shake again.
 //       2026-12-29 (T88a), backend/daemon/we_compat/scene.cpp noteStyling() telling of members that were read (g_false) -> "told: a text with spacing, an outline, a blur and a shadow".
 void gapsSilent()
@@ -10013,6 +10014,7 @@ void gapsSilent()
         {"camera shake written off, with how it would shake", pictured(1), R"(, "camerashake": false, "camerashakeamplitude": 3, "camerashakespeed": 2)"},
         {"camera shake a setting has off", pictured(1), R"(, "camerashake": {"user": "shown", "value": true})", {}, {shown(false)}},
         {"a picture whose script asks for its video", pictured(1, byScript(onInit("thisLayer.getVideoTexture();")))},
+        {"a puppet whose script asks for its bones", pictured(1, byScript(onInit("thisLayer.getBoneCount(); thisLayer.getBoneIndex('x');")), "puppet"), "", puppetFiles(puppetFile(kFigureBones, figureSquares(), {}, {}))},
         {"clicks where no script is told of them", pictured(1, R"(, "disablepropagation": true)")},
         {"a path with a picture's and a text's settings", listOf({R"({"id": 5, "path": {"points": [{"position": "0 0 0"}, {"position": "9 0 0"}]}, "clampuvs": false, "copybackground": false, "anchor": "sideways", "spacing": "3 0"})", wayLayer(1, "parent", "50 25", R"(, "dependencies": [{"id": 5, "type": "path"}])")}), "", systems({{"parent", Sys{.operators = R"({"name": "movementpath"})"}}})},
         {"particles with a picture's", wayLayer(1, "parent", "50 25", R"(, "clampuvs": false, "copybackground": false)"), "", systems({{"parent", Sys{}}})},
@@ -10023,7 +10025,7 @@ void gapsSilent()
 // GOAL (P4.753): the user is told of a rope that is not made or is not done as its settings ask, and not of one that is.
 // WHY-THIS-SHAPE: each row is the same rope of three parts but for one thing, so the plain one's silence and the others' notes are each about that thing. Told by the sentence the user reads.
 // CONTROL: control_batch.sh 2026-12-30 (T89b), each restored green, Lavapipe, --phase gapsSwinging, backend/daemon/we_compat/puppet_swing.cpp, "FAIL: told: <the row>" for each: swingPlan() silent on a rope of one bone (g_none), telling of every rope that hangs from another (g_strands); readBoneSettings() not
-//       asking for the spring (g_spring), the move (g_move), the limits (g_limits) or the torque (g_torque), telling of a chain of the usual kind (g_plain), of any limits (g_left) and of the torque's switch alone (g_nolimit).
+//       asking for the spring (g_spring), the move (g_move), the limits (g_limits) or the torque (g_torque), telling of a chain of the usual kind (g_plain), of any limits (g_left) and of the torque's switch alone (g_nolimit). Those of readBoneSettings() again 2027-01-01, T93c.
 void gapsSwinging()
 {
     const std::string rope = R"("ik": true, "ikcp": true, "ikd": 3, "m": 20, "rf": 10)";
@@ -10048,6 +10050,396 @@ void gapsSwinging()
                            Row{"a rope with the switches the editor leaves on", line(R"(, "re": true, "r": true, "la": true, "lamin": "-3.14159 -3.14159 -3.14159", "lamax": "3.14159 3.14159 3.14159")"), false},
                            Row{"two ropes from one bone", strands, false}, Row{"a rope whose torque is to be limited, by nothing", line(R"(, "lt": true)"), false}}) {
         checkTold({row.name, pictured(1, "", "puppet"), "", puppetFiles(puppetFile(row.bones, figureSquares(), {}, {}))}, row.told ? kNotYet + "swinging hair and clothes" : "");
+    }
+}
+
+// GOAL (P4.773): the user is told of how characters reach for and hold things where a limb is set to inverse kinematics, and where a file has something in the places that are zero in every file seen, in those words and no others;
+//       hair that swings beside such a limb swings on and is not told as missing.
+// WHY-THIS-SHAPE: the sentence the user reads, whole, so that "swinging hair and clothes" beside it shows. Each place by itself, in the version of the file that has it, beside the same file with zeros there, which says nothing: one told of for its version alone would pass otherwise.
+//       That the hair swings is the picture with the limb against the one without, over three seconds, and that it hangs where no animation has it.
+// CONTROL: control_batch.sh 2027-01-01 (T93b), Lavapipe, restored green, --phase gapsReaching, "FAIL: told: <the row>" but for the last. backend/daemon/we_compat/puppet_swing.cpp readBoneSettings(): a chain that is no rope not noted (k_ik) -> the three rows of a limb set to inverse kinematics, a free end without a chain not (k_free) -> "a limb that is no chain ...", every bone that is no chain noted (k_off) -> "... switched off", the limb
+//       noted as hair left out too (k_hair) -> "hair that swings beside ...". backend/daemon/we_compat/scene.cpp enum Part, the two the other way round (k_order) -> "... beside hair that is not done". backend/daemon/we_compat/puppet.cpp skeleton(): the bytes before the pose not looked at (k_before), those after not (k_after), or one short (k_last), or told of whatever they are (k_zeros) -> the rows of each, with and without a pose;
+//       animations(): the number after the id (k_id), after the frames (k_frames), the five bytes (k_five), the sixth (k_sixth), the last of version 6 (k_end) not looked at -> the rows of each in every version that has it, how far it takes the mesh taken for such (k_far) -> "... that says how far ...", told of whatever they are (k_tell) -> "... with zeros ...";
+//       skeleton() taking the swinging from a figure with such a limb (k_swings) -> "FAIL: hair beside a limb set to inverse kinematics is drawn hanging" and "... swings as without it", 85 pictures.
+void gapsReaching()
+{
+    const std::string reaching = kNotYet + "how characters reach for and hold things", hair = R"({"se": true, "r": true, "rf": 4, "ge": true, "m": 5})";
+    const float quarter = float(std::numbers::pi / 2);
+    const auto told = [](const std::string& name, const std::string& mdl, const std::string& want) { checkTold({name, pictured(1, "", "puppet"), "", puppetFiles(mdl)}, want); };
+    // The figure with a limb on its second bone.
+    const auto limbed = [&](const std::string& second, const std::string& limb) {
+        std::vector<MdlBone> bones = kFigureBones;
+        bones[1].settings = second;
+        bones.push_back({0, {0, 10}, {}, limb});
+        std::vector<MdlSquare> squares = figureSquares();
+        squares.push_back({2, -20, 10, -10, 15, 0.25f, 0.75f});
+        return puppetFile(bones, squares, {}, {});
+    };
+    told("a limb set to inverse kinematics", limbed("", R"({"ik": true, "ikd": 2})"), reaching);
+    told("a limb that is no chain but has a free end", limbed("", R"({"ikce": true})"), reaching);
+    told("hair that swings beside a limb set to inverse kinematics", limbed(hair, R"({"ik": true, "ikd": 2})"), reaching);
+    told("a limb set to inverse kinematics beside hair that is not done", limbed(R"({"stiffness": 0.5})", R"({"ik": true, "ikd": 2})"), kNotYet + "swinging hair and clothes, how characters reach for and hold things");
+    told("a limb with inverse kinematics switched off", limbed(hair, R"({"ik": false, "ikd": 2, "ikce": false, "ikcp": false})"), "");
+
+    const auto bytes = [](std::size_t count, std::optional<std::size_t> set = std::nullopt) {
+        std::string out(count, '\0');
+        if (set) out[*set] = '\1';
+        return out;
+    };
+    std::vector<MdlBone> posed = kFigureBones;
+    posed[0].posed = posed[0].bind;
+    for (const auto& [bones, name] : {std::pair{kFigureBones, std::string("a skeleton")}, std::pair{posed, std::string("a skeleton with a pose")}}) {
+        told(name + " with zeros where every file has them", puppetFile(bones, figureSquares(), {}, {}), "");
+        for (const std::size_t at : {0, 1}) told(std::format("{} with a byte set before its pose, number {}", name, at), puppetFile(bones, figureSquares(), {}, {}, {.beforePose = bytes(2, at)}), reaching);
+        for (const std::size_t at : {0, 7}) told(std::format("{} with a byte set after its bones, number {}", name, at), puppetFile(bones, figureSquares(), {}, {}, {.afterPose = bytes(10, at)}), reaching);
+    }
+    // What follows an animation, by version: how many bytes, and those of them that are no zeros' place: whether shapes change, and how far it takes the mesh.
+    struct Version {
+        int number;
+        std::size_t count;
+        std::vector<std::size_t> zeros;
+    };
+    for (const Version& version : {Version{1, 0, {}}, Version{3, 5, {0, 4}}, Version{4, 6, {5}}, Version{5, 30, {4, 5}}, Version{6, 31, {0, 30}}}) {
+        const std::string name = std::format("an animation of version {}", version.number);
+        const MdlForm form{.animations = std::format("MDLA000{}", version.number)};
+        const auto file = [&](const std::string& after, std::array<std::uint32_t, 2> zeros = {0, 0}) {
+            MdlAnimation moves = turning(5, 2, 2, [&](std::uint32_t f) { return f * quarter; });
+            moves.after = after + bytes(4), moves.zeros = zeros;
+            return puppetFile(kFigureBones, figureSquares(), {moves, moves}, {}, form);
+        };
+        std::string plain = bytes(version.count);
+        if (version.number >= 5) std::fill_n(plain.begin() + 6, 24, '\1');
+        told(name + (version.number >= 5 ? " that says how far it takes the mesh" : " with zeros where every file has them"), file(plain), "");
+        told(name + " with a number set after its id", file(plain, {1, 0}), reaching);
+        told(name + " with a number set after its frames", file(plain, {0, 1}), reaching);
+        for (const std::size_t at : version.zeros) {
+            std::string set = plain;
+            set[at] = '\1';
+            told(std::format("{} with a byte set after it, number {}", name, at), file(set), reaching);
+        }
+    }
+
+    // Two pictures at each time, as the figure falls from being turned at 1 s.
+    const std::string figure = std::format(R"({{"id": 1, "image": "models/puppet.json", "origin": "50 25 0", "size": "40 40",
+        "angles": {{"animation": {{"c0": [{0}], "c1": [{0}], "c2": [{1}], "options": {{"fps": 30, "length": 93, "mode": "single"}}}}, "value": "0 0 0"}}}})", keys({{0, 0}}), keys({{0, 0}, {30, 0}, {33, -std::numbers::pi / 2}, {94, -std::numbers::pi / 2}}));
+    std::array<std::vector<Frame>, 2> seen;
+    for (const std::size_t with : {0, 1}) {
+        auto drawn = live(sceneJson(figure), puppetFiles(limbed(hair, with == 1 ? R"({"ik": true, "ikd": 2})" : "")));
+        if (!drawn) return;
+        for (int n = 0; n <= 90; ++n) seen[with].push_back(drawn->at(n / 30.0));
+    }
+    const auto hangs = [](const Frame& f) { return near(f.at(100, 80), kGreen) && near(f.at(130, 50), kClear); };
+    if (!hangs(seen[0][29]) || hangs(seen[0][36])) return harnessFailure("the hair without a limb beside it does not hang, or is not thrown by the turn");
+    check(hangs(seen[1][29]), "hair beside a limb set to inverse kinematics is drawn hanging");
+    int differ = 0;
+    for (std::size_t n = 0; n < seen[0].size(); ++n) differ += seen[0][n].bgra != seen[1][n].bgra;
+    checkCount(differ, 0, "hair beside a limb set to inverse kinematics swings as without it, pictures that differ");
+}
+
+// ---- bones by scripts ------------------------------------------------------------------------------------
+
+// A figure whose every bone but the first has a square 4 units wide around it, of a colour of its own. From Upper, which springs, hang Plain, which does not swing, with Lower, which springs, and a rope
+// (Third) below it, and a rope (Rope) from whose end another hangs (Second). Beside those and apart from them: Alone, which springs, with Tip on it, and a rope (Free). No gravity pulls at them.
+enum Limb : std::size_t { Root, Upper, Plain, Lower, RopeTop, RopeMiddle, RopeEnd, SecondMiddle, SecondEnd, ThirdTop, ThirdMiddle, ThirdEnd, Alone, Tip, FreeTop, FreeMiddle, FreeEnd, kLimbs };
+constexpr const char* kLimbNames[kLimbs] = {"Root", "Upper", "Plain", "Lower", "RopeTop", "RopeMiddle", "RopeEnd", "SecondMiddle", "SecondEnd", "ThirdTop", "ThirdMiddle", "ThirdEnd", "Alone", "Tip", "FreeTop", "FreeMiddle", "FreeEnd"};
+using Spot = std::array<double, 2>;
+// On the canvas, where the animation has them.
+constexpr Spot kHome[kLimbs] = {{50, 25}, {20, 42}, {20, 34}, {20, 26}, {30, 42}, {30, 34}, {30, 26}, {30, 18}, {30, 10}, {10, 34}, {10, 26}, {10, 18}, {60, 40}, {60, 32}, {85, 40}, {85, 32}, {85, 24}};
+constexpr int kAbove[kLimbs] = {-1, Root, Upper, Plain, Upper, RopeTop, RopeMiddle, RopeEnd, SecondMiddle, Plain, ThirdTop, ThirdMiddle, Root, Alone, Root, FreeTop, FreeMiddle};
+// A square's place is read from whole pixels, four to a unit.
+constexpr double kSeenAs = 0.6;
+
+Rgba limbColour(std::size_t limb)
+{
+    const auto part = [](std::size_t n) { return std::uint8_t(n % 3 == 2 ? 255 : n % 3 * 128); };
+    return {part(limb), part(limb / 3), part(limb / 9), 255};
+}
+Files limbFiles()
+{
+    const std::string spring = R"({"se": true, "r": true, "rs": 200, "rf": 10, "ri": 30, "t": true, "ts": 200, "tf": 10, "ti": 30, "tm": 400})", rope = R"({"ik": true, "ikcp": true, "ikce": true, "ikg": false, "ikd": 2, "rf": 1})";
+    std::vector<MdlBone> bones;
+    std::vector<MdlSquare> squares;
+    std::vector<Rgba> colours;
+    for (std::size_t limb = 0; limb < kLimbs; ++limb) {
+        const Spot above = limb == Root ? kHome[Root] : kHome[std::size_t(kAbove[limb])];
+        const bool springs = limb == Upper || limb == Lower || limb == Alone, ends = limb == RopeEnd || limb == SecondEnd || limb == ThirdEnd || limb == FreeEnd;
+        bones.push_back({kAbove[limb], {float(kHome[limb][0] - above[0]), float(kHome[limb][1] - above[1])}, {}, springs ? spring : ends ? rope : ""});
+        colours.push_back(limbColour(limb));
+        if (limb == Root) continue;
+        const float x = float(kHome[limb][0] - kHome[Root][0]), y = float(kHome[limb][1] - kHome[Root][1]);
+        squares.push_back({std::uint32_t(limb), x - 2, y - 2, x + 2, y + 2, (float(limb) + 0.5f) / float(kLimbs), 0.5f});
+    }
+    const MdlAnimation still{5, 30, 30, [bones](std::uint32_t, std::size_t bone) { return MdlKey{bones[bone].bind[0], bones[bone].bind[1], 0}; }};
+    return {{"shaders/puppet.vert", kSkinnedVertex}, {"shaders/puppet.frag", kPlain}, {"models/p.mdl", puppetFile(bones, squares, {still}, {})}, {"materials/limbs.tex", texture(std::uint32_t(kLimbs), 1, colours)},
+            {"models/limbs.json", R"({"material": "materials/limbs.json", "puppet": "models/p.mdl"})"}, {"materials/limbs.json", R"({"passes": [{"shader": "puppet", "blending": "translucent", "textures": ["limbs"]}]})"}};
+}
+
+// Where each part is drawn: nothing for one that is not, as it is off the canvas or under another.
+struct Limbs {
+    std::array<std::optional<Spot>, kLimbs> at;
+    // Of its square's pixels: one partly under another is said to be elsewhere.
+    std::array<int, kLimbs> pixels{};
+
+    explicit Limbs(const Frame& frame)
+    {
+        std::array<std::array<double, 3>, kLimbs> sums{};
+        for (std::uint32_t y = 0; y < frame.height; ++y) {
+            for (std::uint32_t x = 0; x < frame.width; ++x) {
+                const Rgba p = frame.at(x, y);
+                const std::size_t limb = std::size_t((p.r + 64) / 128 + (p.g + 64) / 128 * 3 + (p.b + 64) / 128 * 9);
+                if (limb == Root || limb >= kLimbs || !near(p, limbColour(limb))) continue;
+                sums[limb][0] += x + 0.5, sums[limb][1] += y + 0.5, ++sums[limb][2];
+            }
+        }
+        const double scale = frame.width / 100.0;
+        for (std::size_t limb = 0; limb < kLimbs; ++limb) {
+            if (const auto& [x, y, n] = sums[limb]; n > 0) pixels[limb] = int(n), at[limb] = Spot{x / n / scale, 50 - y / n / scale};
+        }
+    }
+    // As far as can be for one that is not seen.
+    double off(std::size_t limb, const Spot& from) const { return at[limb] ? std::hypot((*at[limb])[0] - from[0], (*at[limb])[1] - from[1]) : 100; }
+    std::string text(std::size_t limb) const { return at[limb] ? std::format("{} at {:.1f}, {:.1f} by {} pixels", kLimbNames[limb], (*at[limb])[0], (*at[limb])[1], pixels[limb]) : std::string(kLimbNames[limb]) + " not seen"; }
+};
+void checkLimbs(bool ok, const std::string& what, const std::string& seen)
+{
+    check(ok, what.c_str());
+    if (!ok) std::fprintf(stderr, "  %s\n", seen.c_str());
+}
+
+// That figure with a script of its own, driven as the daemon drives one, 60 frames a second from 0 on.
+struct Puppeteering {
+    // Run in every turn, `n` being its frame; and put before the script's functions.
+    std::string turn;
+    std::string before = "";
+    // Of the layer, each with a comma before it; and other objects, each with a comma before it.
+    std::string place = R"(, "origin": "50 25 0")";
+    std::string objects = "";
+    // Every frame shown by a second screen too, something having changed between the two that has the figure placed again.
+    bool screens = false;
+};
+std::optional<std::vector<Limbs>> puppeteered(const Puppeteering& how, int until)
+{
+    std::string names = "const ";
+    for (std::size_t limb = 0; limb < kLimbs; ++limb) names += std::format("{}{} = {}", limb == 0 ? "" : ", ", kLimbNames[limb], limb);
+    const std::string script = names + R"(;
+let copy = null;
+const at = (b) => thisLayer.getBoneTransform(b).translation();
+const moved = (x, y) => Mat4.fromTranslation(new Vec3(x, y, 0));
+const put = (b, x, y) => thisLayer.setBoneTransform(b, moved(x, y));
+const push = (b, x, y) => thisLayer.applyBonePhysicsImpulse(b, new Vec3(x, y, 0));
+const reset = (b) => thisLayer.resetBonePhysicsSimulation(b);
+)" + how.before + "\nexport function update(value) { const n = Math.round(engine.runtime * 60); " + how.turn + " return value; }";
+    const std::string scene = sceneJson(R"({"id": 1, "name": "figure", "image": "models/limbs.json", "size": "100 50", "animationlayers": [{"id": 9, "animation": 5, "visible": true, "blend": 1, "rate": 1}])" + how.place + byScript(script) + "}" + how.objects);
+    const Files files = joined({limbFiles(), kBlock});
+    const Setting settings[] = {setting("between", Setting::Type::Bool, false)};
+    auto drawn = live(scene, files, {}, {}, std::nullopt, 400, 200);
+    if (!drawn) return std::nullopt;
+    const auto read = fixtureScene(drawn->files, scene, files);
+    if (!read) return std::nullopt;
+    SceneScripting scripting;
+    scripting.program = WALLPAPERX_SCENE_SCRIPTS_PATH;
+    scripting.wait = std::chrono::seconds(10);
+    drawn->renderer.reset();
+    drawn->renderer.emplace(gpu()->device, *read, *drawn->files, *gpu()->compiler, settings, std::nullopt, wallpaperx::GiveWay::inPlace(), wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::Automatic}, &scripting);
+    SceneRenderer& renderer = *drawn->renderer;
+    SceneScripts* const scripts = renderer.scripts();
+    if (scripts == nullptr) return harnessFailure("the figure's script was not started"), std::nullopt;
+    std::vector<Limbs> out;
+    for (int n = 0; n <= until; ++n) {
+        const double seconds = n / 60.0;
+        renderer.setTime(seconds);
+        scripts->collect();
+        renderer.dropUnseenPushes();
+        renderer.tellTextBoxes();
+        scripts->update(seconds, std::chrono::seconds(10));
+        renderer.dropUnseenPushes();
+        if (scripts->pending()) return harnessFailure("the figure's script did not answer in time"), std::nullopt;
+        renderer.prepare(400, 200, CanvasShortfall::Throw);
+        const Frame first = drawn->again();
+        out.emplace_back(first);
+        if (!how.screens) continue;
+        const Setting between[] = {setting("between", Setting::Type::Bool, n % 2 == 0)};
+        renderer.apply(between);
+        renderer.prepare(400, 200, CanvasShortfall::Throw);
+        if (drawn->again().bgra != first.bgra) {
+            checkLimbs(false, "two screens that share a scene show a pushed figure the same", std::format("not in frame {}", n));
+            return out;
+        }
+    }
+    return out;
+}
+// The furthest any of `limbs` is from home, `aside` from where that is at first, in those frames; and where that was seen.
+std::pair<double, std::string> furthest(const std::vector<Limbs>& seen, std::size_t from, std::size_t until, std::initializer_list<std::size_t> limbs, const Spot& aside = {0, 0})
+{
+    std::pair<double, std::string> out{-1, "no frames"};
+    for (std::size_t n = from; n <= until && n < seen.size(); ++n) {
+        for (const std::size_t limb : limbs) {
+            const double off = seen[n].off(limb, {kHome[limb][0] + aside[0], kHome[limb][1] + aside[1]});
+            if (off > out.first) out = {off, std::format("{:.1f} off in frame {}: {}", off, n, seen[n].text(limb))};
+        }
+    }
+    return out;
+}
+constexpr std::initializer_list<std::size_t> kHanging = {Upper, Plain, Lower, RopeTop, RopeMiddle, RopeEnd, SecondMiddle, SecondEnd, ThirdTop, ThirdMiddle, ThirdEnd}, kBeside = {Alone, Tip, FreeTop, FreeMiddle, FreeEnd};
+
+// GOAL (P4.766): a part a script holds is drawn where the script put it, in that very frame, and what hangs from it beside it; let go, it goes on from there, past its place and back to it; one that does not swing is
+//       in its place in the next frame. Also in a layer that is turned, made smaller and in a turned group, where a script puts one part by where it reads another.
+// WHY-THIS-SHAPE: by the pictures, through the scripts' own process. The held part is put elsewhere in each frame, so one drawn where the script had it a frame before is 2 units off. Home again alone would pass for a
+//       part that jumps there, so the frame after it was let go and how far past home it swings are checks of their own.
+// CONTROL: control_batch.sh 2027-01-01 (T93a), Lavapipe, restored green, --phase bonesHeld. backend/daemon/we_render/scene_renderer.cpp: asScripted() passing over what is set (h_place) -> "FAIL: a part that swings is drawn where a script holds it", moving what hangs from Alone aside (h_along) -> "... what hangs from a held part goes along",
+//       taking a place in the scene by the figure alone and not by the bone above (h_scene) -> "... turned and made smaller: a part that springs and a rope's end ...", setting only where a bone is and not how large (h_below) -> "... turned and made smaller: what hangs from a held part ..."; swingPuppet() not calling hold() (h_goes) -> "... a part let go goes on from where it was held".
+//       backend/daemon/we_scripts/scene_scripts.cpp takeBones() keeping what an answer no longer says (h_kept) -> "... swings past its place", "... comes back to its place" and "... a part that does not swing ...". backend/daemon/we_scripts/script_library.js Layer's world place without its parents (h_read) -> "... a part put beside another is drawn beside it".
+void bonesHeld()
+{
+    if (const auto seen = puppeteered({.turn = "if (n >= 30 && n < 40) put(Alone, 60 - 2 * (n - 29), 40);"}, 200)) {
+        double held = 0, along = 0, past = 0;
+        for (int n = 30; n < 40; ++n) {
+            const double x = 60 - 2 * (n - 29);
+            held = std::max(held, (*seen)[std::size_t(n)].off(Alone, {x, 40})), along = std::max(along, (*seen)[std::size_t(n)].off(Tip, {x, 32}));
+        }
+        checkLimbs(held < kSeenAs, "a part that swings is drawn where a script holds it", std::format("{:.1f} off", held));
+        checkLimbs(along < kSeenAs, "what hangs from a held part goes along", std::format("{:.1f} off", along));
+        const double left = (*seen)[40].off(Alone, kHome[Alone]);
+        checkLimbs(left > 8 && left < 30, "a part let go goes on from where it was held", std::format("{:.1f} from home, of 20; {}", left, (*seen)[40].text(Alone)));
+        for (std::size_t n = 40; n < 100; ++n) past = std::max(past, (*seen)[n].at[Alone].value_or(Spot{})[0] - kHome[Alone][0]);
+        checkLimbs(past > 2, "a part let go swings past its place", std::format("{:.1f} past it", past));
+        const auto [home, where] = furthest(*seen, 190, 200, {Alone, Tip});
+        checkLimbs(home < kSeenAs, "a part let go comes back to its place", where);
+    }
+    if (const auto seen = puppeteered({.turn = "if (n >= 30 && n < 40) put(Tip, 45, 20);"}, 45)) {
+        const double held = (*seen)[39].off(Tip, {45, 20}), after = (*seen)[40].off(Tip, kHome[Tip]);
+        checkLimbs(held < kSeenAs && after < kSeenAs, "a part that does not swing is drawn where it is held, and in its place once let go", std::format("held {:.1f} off, then {:.1f} from its place", held, after));
+    }
+    const std::string place = R"(, "parent": 2, "origin": "0 0 0", "scale": "0.5 0.5 1", "angles": "0 0 0.4")", group = R"(, {"id": 2, "origin": "50 25 0", "angles": "0 0 0.5"})";
+    if (const auto seen = puppeteered({.turn = "if (n >= 30) { const p = at(Alone); put(Tip, p.x + 10, p.y + 4); put(FreeEnd, 80, 10); put(Upper, 75, 40); }", .place = place, .objects = group}, 35)) {
+        const Limbs& last = seen->back();
+        const Spot by = last.at[Alone].value_or(Spot{});
+        checkLimbs(last.at[Alone] && last.off(Tip, {by[0] + 10, by[1] + 4}) < kSeenAs, "turned and made smaller: a part put beside another is drawn beside it", last.text(Alone) + ", " + last.text(Tip));
+        checkLimbs(last.off(Upper, {75, 40}) < kSeenAs && last.off(FreeEnd, {80, 10}) < kSeenAs, "turned and made smaller: a part that springs and a rope's end are drawn where they are held", last.text(Upper) + ", " + last.text(FreeEnd));
+        // Put there without a turn and at its full size, which what hangs from it then has too.
+        checkLimbs(last.off(Plain, {75, 32}) < kSeenAs, "turned and made smaller: what hangs from a held part goes along", last.text(Plain));
+    }
+}
+
+// GOAL (P4.767): a push moves the part it names, and only that, once: as far as its speed takes it against its spring, and home again; the same on two screens; also when made in init() with a text after the figure.
+// WHY-THIS-SHAPE: how far is worked out: at v units a second, against a spring of 200 and a friction of 10, at most v / w * exp(-5 t) * sin(w t), w being the root of 175, which is 0.0447 v. A push that counts in each
+//       frame from there on, or for each screen, goes further; that it moves at all would pass for both. That an impulse is a speed is a guess the films fit (P4-62).
+// CONTROL: control_batch.sh 2027-01-01 (T93a), Lavapipe, restored green, --phase bonesPushed. backend/daemon/we_render/scene_renderer.cpp: swingPuppet() not taking out what it has done (p_again) -> "FAIL: a push swings a part once ..." and "... a pushed part comes back ...", doing it again at the same moment (p_twice) -> "... on two screens swings a part as it does on one"; puppetLayer() giving the bones asked for to
+//       its layer as it is made (p_init) -> "... a push in init() ...". backend/daemon/we_compat/puppet_swing.cpp: push() the other way (p_way) -> "... to the right"; advance() showing the animation at a moment drawn already (p_second) -> "... two screens that share a scene ...". backend/daemon/we_scripts/script_library.js #named() always all (p_all) -> "... the parts it does not name ...".
+void bonesPushed()
+{
+    const auto once = puppeteered({.turn = "if (n === 30) push(Alone, 300, 0);"}, 200);
+    if (!once) return;
+    const auto [far, where] = furthest(*once, 30, 200, {Alone});
+    checkLimbs(std::abs(far - 0.0447 * 300) < 1, "a push swings a part once, as far as its speed takes it", where);
+    double right = 0;
+    for (const Limbs& each : *once) right = std::max(right, each.at[Alone].value_or(Spot{})[0] - kHome[Alone][0]);
+    checkLimbs(std::abs(right - far) < kSeenAs, "a push to the right moves a part to the right", std::format("{:.1f} to the right, {}", right, where));
+    const auto [home, last] = furthest(*once, 190, 200, kBeside);
+    checkLimbs(home < kSeenAs, "a pushed part comes back to its place", last);
+    const auto [other, which] = furthest(*once, 0, 200, {Upper, Lower, RopeEnd, SecondEnd, ThirdEnd, FreeEnd});
+    checkLimbs(other < kSeenAs, "a push leaves the parts it does not name where they are", which);
+
+    if (const auto shared = puppeteered({.turn = "if (n === 30) push(Alone, 300, 0);", .screens = true}, 60)) {
+        double differs = 0;
+        for (std::size_t n = 0; n < shared->size(); ++n) differs = std::max(differs, (*shared)[n].off(Alone, (*once)[n].at[Alone].value_or(Spot{})));
+        checkLimbs(shared->size() == 61 && differs < kSeenAs, "a push on two screens swings a part as it does on one", std::format("{:.1f} apart in {} frames", differs, shared->size()));
+    }
+    const std::string words = R"(, {"id": 3, "text": "A", "font": "fonts/block.ttf", "pointsize": 1, "parent": 1, "origin": "0 -20 0"})";
+    if (const auto begun = puppeteered({.turn = "", .before = "export function init(value) { push(Alone, 300, 0); return value; }", .objects = words}, 30)) {
+        const auto [reached, at] = furthest(*begun, 0, 30, {Alone});
+        checkLimbs(reached > 10, "a push in init() moves a figure that a text comes after", at);
+    }
+}
+
+// GOAL (P4.768): what a script resets is at rest in that frame and in those after: springs below springs, ropes below springs and below ropes, also below a part the script holds in the scene, and where the whole layer jumps in
+//       that turn; and what it does not name swings on as it did.
+// WHY-THIS-SHAPE: every part of the figure is asked for in every frame for half a second, as a part laid by where its parent was before it was reset is right in the frame of the reset and thrown in the next. Each time
+//       the parts are first seen to be away, or in a run without the reset to be thrown, as a figure that never moved would pass.
+// CONTROL: control_batch.sh 2027-01-01 (T93a), Lavapipe, restored green, --phase bonesReset. backend/daemon/we_compat/puppet_swing.cpp reset(): laying parts by where the one above was before (r_parent) -> "FAIL: springs and ropes on one another, dragged away and reset ...", leaving the layer behind (r_jump) -> "... a figure that jumps and is reset ...", doing nothing unless all is reset (r_one) -> "... the one part that is reset ...",
+//       always all (r_all) -> "... a part swings on as it did ...". backend/daemon/we_render/scene_renderer.cpp: swingPuppet() not laying them again once it knows where a held one lies (r_held) -> "... above and below a held part ...", told the layer stands still (r_thrown) -> "... a figure that jumps is thrown"; asScripted() passing over what is set (r_away, r_above) -> both "... away before a reset".
+void bonesReset()
+{
+    const std::string drag = "if (n >= 30 && n < 34) { put(Upper, 40, 30); put(SecondEnd, 60, 12); } ";
+    if (const auto seen = puppeteered({.turn = drag + "if (n === 34) reset();"}, 70)) {
+        double least = 100;
+        for (const std::size_t limb : {Upper, Lower, RopeEnd, SecondEnd, ThirdEnd}) least = std::min(least, (*seen)[33].off(limb, kHome[limb]));
+        checkLimbs(least > 3, "springs and ropes on one another are away before a reset", std::format("one is {:.1f} from its place only", least));
+        const auto [off, where] = furthest(*seen, 34, 70, kHanging);
+        checkLimbs(off < kSeenAs, "springs and ropes on one another, dragged away and reset, rest from that frame on", where);
+    }
+    const std::string holds = "put(Plain, 20, 34); if (n >= 30 && n < 34) put(Upper, 45, 42); ";
+    if (const auto seen = puppeteered({.turn = holds + "if (n === 34) reset();"}, 70)) {
+        const double away = (*seen)[33].off(Upper, kHome[Upper]);
+        checkLimbs(away > 15, "the part above a held one is away before a reset", std::format("{:.1f} from its place", away));
+        const auto [off, where] = furthest(*seen, 34, 70, kHanging);
+        checkLimbs(off < kSeenAs, "what swings above and below a held part rests from the frame it is reset on", where);
+    }
+    const std::string jumps = "if (n === 30) { thisLayer.origin = new Vec3(58, 21, 0); ";
+    const auto thrown = puppeteered({.turn = jumps + "}"}, 40), rested = puppeteered({.turn = jumps + "reset(); }"}, 60);
+    if (thrown && rested) {
+        const auto [off, where] = furthest(*thrown, 30, 40, {Upper, Lower, ThirdEnd, Alone, FreeEnd}, {8, -4});
+        checkLimbs(off > 3, "a figure that jumps is thrown", where);
+        const auto [hangs, which] = furthest(*rested, 30, 60, kHanging, {8, -4});
+        const auto [apart, other] = furthest(*rested, 30, 60, kBeside, {8, -4});
+        checkLimbs(hangs < kSeenAs && apart < kSeenAs, "a figure that jumps and is reset in one turn rests where it came to", which + "; " + other);
+    }
+    const std::string both = "if (n === 30) { push(Alone, 300, 0); push(Upper, 120, 0); } ";
+    const auto swings = puppeteered({.turn = both}, 90), one = puppeteered({.turn = both + "if (n === 34) reset(Upper);"}, 90);
+    if (swings && one) {
+        const double away = (*one)[33].off(Upper, kHome[Upper]), still = (*one)[36].off(Alone, kHome[Alone]);
+        const auto [off, where] = furthest(*one, 34, 90, {Upper});
+        checkLimbs(away > 3 && off < kSeenAs, "the one part that is reset rests from that frame on", std::format("{:.1f} away before; {}", away, where));
+        double differs = 0;
+        for (std::size_t n = 34; n <= 90; ++n) differs = std::max(differs, (*one)[n].off(Alone, (*swings)[n].at[Alone].value_or(Spot{})));
+        checkLimbs(still > 5 && differs < kSeenAs, "a part swings on as it did when another is reset", std::format("{:.1f} away after it, {:.1f} from where it swings without", still, differs));
+    }
+}
+
+// GOAL (P4.769): in one turn a push before a reset of its bone, of its rope or of all is gone, and one after it moves the part, as one before a reset of something else does.
+// WHY-THIS-SHAPE: each order of each pair by itself, as a rule that always drops, or never does, is right for one of the two.
+// CONTROL: control_batch.sh 2027-01-01 (T93a), Lavapipe, restored green, --phase bonesOrder. backend/daemon/we_scripts/scene_scripts.cpp takeBones(): a reset taking no push away (o_rope) -> "FAIL: a push, then a reset of another bone of the rope: the part stays", taking all away (o_wide) -> "... another part: the part moves". That and backend/daemon/we_scripts/script_library.js reset() keeping them too (o_bone) -> "... that bone: the part stays" and
+//       "... of all: the part stays", as either alone is enough there. script_library.js #tell() sending resets last (o_last1) -> all three "..., then a push: the part moves".
+void bonesOrder()
+{
+    struct Row {
+        const char* name;
+        const char* calls;
+        std::size_t limb;
+        bool moves;
+    };
+    for (const Row& row : {Row{"a push, then a reset of another bone of the rope", "push(FreeEnd, 120, 0); reset(FreeMiddle);", FreeEnd, false}, Row{"a reset of another bone of the rope, then a push", "reset(FreeMiddle); push(FreeEnd, 120, 0);", FreeEnd, true},
+                           Row{"a push, then a reset of that bone", "push(Alone, 300, 0); reset(Alone);", Alone, false}, Row{"a reset of a bone, then a push", "reset(Alone); push(Alone, 300, 0);", Alone, true},
+                           Row{"a push, then a reset of all", "push(Alone, 300, 0); reset();", Alone, false}, Row{"a reset of all, then a push", "reset(); push(Alone, 300, 0);", Alone, true},
+                           Row{"a push, then a reset of another part", "push(Alone, 300, 0); reset(FreeEnd);", Alone, true}}) {
+        const auto seen = puppeteered({.turn = std::format("if (n === 30) {{ {} }}", row.calls)}, 45);
+        if (!seen) return;
+        const auto [off, where] = furthest(*seen, 30, 45, {row.limb});
+        checkLimbs(row.moves ? off > 5 : off < kSeenAs, std::string(row.name) + (row.moves ? ": the part moves" : ": the part stays"), where);
+    }
+}
+
+// GOAL (P4.770): a script that sets, pushes and resets the bones of a copy it made, or sets and pushes the figure's own by numbers that are none, runs on, and the figure's part that it did so to stays in its place.
+// WHY-THIS-SHAPE: told by another part, which the same script puts elsewhere in each frame: once the scripts are given up, it is in its place again. Two seconds, as a process that ends is started again a few times.
+// CONTROL: control_batch.sh 2027-01-01 (T93a), Lavapipe, restored green, --phase bonesCopied, backend/daemon/we_scripts/script_library.js: answer() sending what is asked of a copy (c_dup) -> both "FAIL: a copy by ...: the scripts run on", as asked of the figure (c_onto) -> both "...: the figure's own part stays ..."; bearable() always true (c_places) -> "FAIL: places that are no numbers: the scripts run on" and "pushes ...";
+//       set() taking the origin instead (c_zero) -> "places ...: the figure's own part stays ...", push() a speed of 500 (c_clamp) -> "pushes ...: the figure's own part stays ...".
+void bonesCopied()
+{
+    const std::string touched = "if (copy) { copy.setBoneTransform(Alone, moved(20, 10)); copy.applyBonePhysicsImpulse(FreeEnd, new Vec3(300, 0, 0)); copy.resetBonePhysicsSimulation(Alone); copy.applyBonePhysicsImpulse(Alone, new Vec3(300, 0, 0)); } ";
+    const std::pair<const char*, std::string> rows[] = {
+        {"a copy by duplicateLayer()", "if (n === 5) copy = thisScene.duplicateLayer(thisLayer); " + touched},
+        {"a copy by createLayer()", "if (n === 5) copy = thisScene.createLayer(thisScene.getInitialLayerConfig(thisLayer)); " + touched},
+        {"places that are no numbers", "if (n >= 5) { put(Alone, 0 / 0, 0); put(Alone, 1 / 0, 0); put(Alone, 1e300, 0); } "},
+        {"pushes that are no numbers", "if (n >= 5) { push(Alone, 0 / 0, 0); push(Alone, 1 / 0, 0); push(Alone, 1e300, 0); } "},
+    };
+    for (const auto& [name, calls] : rows) {
+        const auto seen = puppeteered({.turn = calls + "put(Tip, 40 + n % 10, 20);"}, 120);
+        if (!seen) return;
+        double off = 0;
+        for (std::size_t n = 110; n <= 120; ++n) off = std::max(off, (*seen)[n].off(Tip, {40.0 + double(n % 10), 20}));
+        checkLimbs(off < kSeenAs, std::string(name) + ": the scripts run on", std::format("what they move is {:.1f} off", off));
+        const auto [away, where] = furthest(*seen, 0, 120, {Alone, FreeEnd});
+        checkLimbs(away < kSeenAs, std::string(name) + ": the figure's own part stays in its place", where);
     }
 }
 
@@ -12355,6 +12747,270 @@ void groupAlone()
     }
 }
 
+// ---- presses on figures and on what is attached to them ------------------------------------------------
+
+// A figure 100 by 50: Trunk, 10 wide and 14 high, more of it below its bone than above, to the left of its middle; a bone without a name, its number 1, 6 by 6, in the middle; and Hand on that, 4 wide and 8 high, to its right, with a point, "grip", 8 above Hand's middle. Bone 1 is where `arm` has it in each thirtieth of a second.
+// In a layer at 50 25, where no animation is switched on: Trunk at 30 25, 1 at 50 25, Hand at 64 25, grip at 64 33.
+Files dollFiles(const std::function<MdlKey(std::uint32_t)>& arm)
+{
+    const std::vector<MdlBone> bones = {{-1, {-20, 0}, {}, "", "Trunk"}, {0, {20, 0}, {}}, {1, {14, 0}, {}, "", "Hand"}};
+    const auto colour = [](int bone) { return (float(bone) + 0.5f) / 3; };
+    const std::vector<MdlSquare> squares = {{0, -25, -9, -15, 5, colour(0), 0.5f}, {1, -3, -3, 3, 3, colour(1), 0.5f}, {2, 12, -4, 16, 4, colour(2), 0.5f}};
+    const MdlAnimation moves{5, 30, 120, [bones, arm](std::uint32_t frame, std::size_t bone) { return bone == 1 ? arm(frame) : MdlKey{bones[bone].bind[0], bones[bone].bind[1], 0}; }};
+    return joined({groupFiles(), {{"shaders/puppet.vert", kSkinnedVertex}, {"shaders/puppet.frag", kPlain}, {"models/p.mdl", puppetFile(bones, squares, {moves}, {{"grip", 2, {0, 8}}})}, {"materials/doll.tex", texture(3, 1, {kRed, kGreen, kBlue})},
+                                 {"models/doll.json", R"({"material": "materials/doll.json", "puppet": "models/p.mdl"})"}, {"materials/doll.json", R"({"passes": [{"shader": "puppet", "blending": "translucent", "textures": ["doll"]}]})"}}});
+}
+// Bone 1 raised by 5 and turned a quarter round, so that in a layer at 50 25 it is at 50 30, Hand lies on its side at 50 44, and grip is at 42 44, its own "up" pointing left.
+MdlKey raised(std::uint32_t) { return {20, 5, float(std::numbers::pi / 2)}; }
+const std::string kAnimated = R"(, "animationlayers": [{"id": 9, "animation": 5, "visible": true, "blend": 1, "rate": 1}])", kAt50 = R"(, "origin": "50 25 0")", kOnGrip = R"(, "parent": 1, "attachment": "grip", "origin": "0 0 0")";
+std::string doll(int id, const std::string& more) { return std::format(R"({{"id": {}, "name": "doll{}", "image": "models/doll.json", "size": "100 50"{}}})", id, id, more); }
+
+// What a script says it heard, in the picture: a white square for each thing, in a row of its own at the lower left for two frames, in a place that says which bone.
+enum Heard : int { Down, Up, Click, Held, Moved, Entered, Left, kHearings };
+constexpr const char* kBoneSaid[] = {"none", "Trunk", "1", "Hand", "another"};
+// Beside those, the place on the layer that it was pressed at, as far from 80 2.
+constexpr Spot kLocalFrom = {80, 2};
+// `turn` runs in every one.
+std::string hearing(const std::string& turn = "")
+{
+    return R"(
+const life = {};
+let down = false, presses = 0;
+const show = (row, x, y) => { thisScene.getLayer('mark' + row).origin = new Vec3(x, y, 0); life[row] = 2; };
+const said = (row, event) => show(row, 4 + 5 * (event.hitBox === undefined ? 0 : 1 + (['Trunk', '1', 'Hand'].indexOf(event.hitBox) + 4) % 4), 2 + 2 * row);
+export function cursorDown(event) { down = true; ++presses; said(0, event); show(7, 80 + event.localPosition.x, 2 + event.localPosition.y); }
+export function cursorUp(event) { down = false; said(1, event); }
+export function cursorClick(event) { said(2, event); }
+export function cursorMove(event) { said(down ? 3 : 4, event); }
+export function cursorEnter(event) { said(5, event); }
+export function cursorLeave(event) { said(6, event); }
+export function update(value) {
+    for (const row in life) if (life[row]-- === 0) thisScene.getLayer('mark' + row).origin = new Vec3(-20, -20, 0);
+    )" + turn + "\n    return value;\n}";
+}
+struct PointTo {
+    int frame = 0;
+    Spot at{};
+    bool down = false;
+};
+struct Pressing {
+    std::vector<Frame> frames;
+
+    // Which bones that row names within eight frames of `from`, one after another; "nothing" where it is not heard.
+    std::string heard(int row, int from, int frames_ = 8) const
+    {
+        std::string out;
+        for (std::size_t n = std::size_t(from); n < std::size_t(from + frames_) && n < frames.size(); ++n) {
+            for (int said = 0; said < 5; ++said) {
+                if (near(frames[n].at(std::uint32_t(4 * (4 + 5 * said)), std::uint32_t(4 * (50 - (2 + 2 * row)))), kWhite) && !out.ends_with(kBoneSaid[said])) out += (out.empty() ? "" : " ") + std::string(kBoneSaid[said]);
+            }
+        }
+        return out.empty() ? "nothing" : out;
+    }
+    // Where on the layer, from its top left corner, y down, as the script has it.
+    std::optional<Spot> local(int from) const
+    {
+        for (std::size_t n = std::size_t(from); n < std::size_t(from + 8) && n < frames.size(); ++n) {
+            double x = 0, y = 0, count = 0;
+            for (std::uint32_t row = 200 - 4 * 18; row < 200; ++row) {
+                for (std::uint32_t column = 4 * 76; column < 400; ++column) {
+                    if (near(frames[n].at(column, row), kWhite)) x += column + 0.5, y += row + 0.5, ++count;
+                }
+            }
+            if (count > 0) return Spot{x / count / 4 - kLocalFrom[0], 50 - y / count / 4 - kLocalFrom[1]};
+        }
+        return std::nullopt;
+    }
+    Rgba at(int frame, const Spot& spot) const { return frames.at(std::size_t(frame)).at(std::uint32_t(4 * spot[0]), std::uint32_t(4 * (50 - spot[1]))); }
+};
+// The objects driven as the daemon drives a scene, 60 frames a second, the pointer going where `trail` has it in those frames.
+std::optional<Pressing> pressing(const std::string& objects, const Files& files, const std::vector<PointTo>& trail, int until)
+{
+    std::string marks;
+    for (int row = 0; row <= kHearings; ++row) marks += std::format(R"(, {{"id": {}, "name": "mark{}", "image": "models/white.json", "origin": "-20 -20 0", "size": "{}"}})", 90 + row, row, row == kHearings ? "1 1" : "3 1.5");
+    const std::string scene = sceneJson(objects + marks);
+    auto drawn = live(scene, files, {}, kGroupAssets, std::nullopt, 400, 200);
+    if (!drawn) return std::nullopt;
+    const auto read = fixtureScene(drawn->files, scene, files, kGroupAssets);
+    if (!read) return std::nullopt;
+    SceneScripting scripting;
+    scripting.program = WALLPAPERX_SCENE_SCRIPTS_PATH;
+    scripting.wait = std::chrono::seconds(10);
+    drawn->renderer.reset();
+    drawn->renderer.emplace(gpu()->device, *read, *drawn->files, *gpu()->compiler, std::span<const Setting>{}, std::nullopt, wallpaperx::GiveWay::inPlace(), wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::Automatic}, &scripting);
+    SceneRenderer& renderer = *drawn->renderer;
+    SceneScripts* const scripts = renderer.scripts();
+    if (scripts == nullptr) return harnessFailure("the scripts were not started"), std::nullopt;
+    Pressing out;
+    for (int n = 0; n <= until; ++n) {
+        const double seconds = n / 60.0;
+        renderer.setTime(seconds);
+        for (const PointTo& to : trail) {
+            const Pointer state = PointerOver{to.at[0] / 100, 1 - to.at[1] / 50, to.down};
+            if (to.frame == n) renderer.point({&state, 1}, 400, 200, seconds);
+        }
+        scripts->collect();
+        renderer.tellTextBoxes();
+        scripts->update(seconds, std::chrono::seconds(10));
+        renderer.dropUnseenPushes();
+        if (scripts->pending() || scripts->ended()) return harnessFailure("the scripts did not answer in time, or were given up"), std::nullopt;
+        renderer.prepare(400, 200, CanvasShortfall::Throw);
+        out.frames.push_back(drawn->again());
+    }
+    return out;
+}
+// The pointer comes there, is pressed two frames later and let go after two more; what a script hears of it is seen within eight frames of `from`.
+void addPress(std::vector<PointTo>& trail, int from, const Spot& at)
+{
+    trail.push_back({from, at}), trail.push_back({from + 2, at, true}), trail.push_back({from + 4, at});
+}
+// One after another, each at a place and with what its script is to hear pressed.
+struct Press {
+    Spot at;
+    std::string wanted;
+    const char* what;
+};
+constexpr int pressFrom(std::size_t i) { return 4 + 10 * int(i); }
+std::optional<Pressing> checkPresses(const std::string& name, const std::string& objects, const Files& files, const std::vector<Press>& presses)
+{
+    std::vector<PointTo> trail;
+    for (std::size_t i = 0; i < presses.size(); ++i) addPress(trail, pressFrom(i), presses[i].at);
+    auto seen = pressing(objects, files, trail, pressFrom(presses.size()));
+    if (!seen) return std::nullopt;
+    for (std::size_t i = 0; i < presses.size(); ++i) {
+        const std::string got = seen->heard(Down, pressFrom(i));
+        checkLimbs(got == presses[i].wanted, name + ": " + presses[i].what, std::format("wanted {}, heard {}", presses[i].wanted, got));
+    }
+    return seen;
+}
+
+// GOAL (P4.771): a press on a figure names the bone under the pointer as it is drawn, by its name, or by its number where it has none: at the press, while the button is down, at the release and the click; none beside every bone, nor without a press.
+//       So where its animation has it, where a script put it, with what hangs from it and not in the old place, in a figure that is mirrored and turned, and below a layer attached to another figure. No press finds a bone made flat.
+// WHY-THIS-SHAPE: what the script heard is shown in the picture, by squares whose place says the name. Each place pressed is worked out from the figure by hand, and wherever a wrong rule would find the bone, that place is pressed too and is to name none. Hand is twice as high as wide and pressed
+//       near its end, so a box that does not turn with it is missed; Trunk is pressed where it is only on one side of its bone, so one turned half round is.
+// CONTROL: control_batch.sh 2027-01-01 (T93b), Lavapipe, restored green, --phase bonesPressed, each row below "FAIL: <the figure>: <the row>". backend/daemon/we_scripts/script_library.js: Skeleton.at() finding nothing (n_none) -> every row that names a bone; eventsOf() naming one with cursorDown alone (n_down) -> "moved with the button down ...", "the release ..." and "the click ...", or whenever one is under the pointer (n_always) -> the two without a press and the two pressed beside;
+//       at() with boxes 10 wider (n_wide) -> "a press beside every bone ..." and "a press above it", giving a number for text (n_index) -> the rows of the bone without a name, boxes that do not turn (n_turn) -> "... raised: and not where it would be without the turn", a mirrored bone taken for one that is not (n_sign) -> "... mirrored and turned: a bone is found ...", a flat one taken for one of full size (n_flat) -> "a bone scaled to nothing: ..." and "a bone without a width: a press ...";
+//       turn() taking the bones back to their animation before the press is looked for (n_sets) -> the four rows of a part put elsewhere, and "... nor is what hangs from it found"; Layer's world place without its scale (n_scale) -> "... not where it would be without the mirror", its angles (n_angle) -> "... nor without the turn", the point (n_below) -> the four rows below an attached layer.
+//       backend/daemon/we_render/scene_renderer.cpp swingPuppet() not telling where the bones stand (n_rest) -> "... raised: not where the bone is at rest".
+// COVERAGE-ASSERT: "nothing" and "none" are told apart: a press that the script does not hear of at all passes for no bone.
+void bonesPressed()
+{
+    const auto atHome = [](std::uint32_t) { return MdlKey{20, 0, 0}; };
+    const auto listens = [](const std::string& turn = "") { return byScript(hearing(turn)); };
+    {
+        // Taken by the hand, dragged off it, let go, moved on over the hand again; then pressed beside everything and dragged onto the hand.
+        const std::vector<PointTo> trail = {{4, {64, 25}}, {6, {64, 25}, true}, {12, {40, 40}, true}, {16, {40, 40}}, {24, {64, 26}}, {34, {41, 25}}, {36, {41, 25}, true}, {42, {64, 25}, true}, {46, {64, 25}}};
+        const auto seen = pressing(doll(1, kAt50 + listens()), dollFiles(atHome), trail, 54);
+        if (!seen) return;
+        const auto heard = [&](int row, int from, int frames, const std::string& wanted, const char* what) {
+            const std::string got = seen->heard(row, from, frames);
+            checkLimbs(got == wanted, std::string("a figure that stands still: ") + what, std::format("wanted {}, heard {}", wanted, got));
+        };
+        heard(Down, 4, 8, "Hand", "a press names the bone under the pointer");
+        heard(Held, 12, 4, "Hand", "moved with the button down it names the bone that was pressed");
+        heard(Up, 16, 8, "Hand", "the release names the bone that was pressed");
+        heard(Click, 16, 8, "Hand", "the click names the bone that was pressed");
+        heard(Moved, 4, 2, "none", "the pointer over a bone without a press names none");
+        heard(Moved, 24, 8, "none", "the pointer over a bone after the release names none");
+        heard(Down, 34, 8, "none", "a press beside every bone names none");
+        heard(Held, 42, 4, "none", "pressed beside every bone and dragged onto one it names none");
+        heard(Up, 46, 8, "none", "pressed beside every bone and let go over one it names none");
+    }
+    checkPresses("a figure that stands still", doll(1, kAt50 + listens()), dollFiles(atHome), {{{27, 28}, "Trunk", "a press on a bone with a name"}, {{52, 23}, "1", "a press on a bone without a name gives its number"}, {{64, 28.5}, "Hand", "a press on another bone"}, {{64, 31}, "none", "a press above it"}});
+    checkPresses("a figure its animation has raised", doll(1, kAt50 + kAnimated + listens()), dollFiles(raised),
+                 {{{53, 44}, "Hand", "a bone that is turned is found where it is drawn"}, {{50, 47.5}, "none", "and not where it would be without the turn"}, {{50, 31}, "1", "the bone it hangs from"}, {{64, 25}, "none", "not where the bone is at rest"}});
+    // The first press has the script put bone 1 elsewhere, from that frame on.
+    if (const auto seen = checkPresses("a part a script put elsewhere", doll(1, kAt50 + listens("if (presses > 0) thisLayer.setBoneTransform(1, Mat4.fromTranslation(new Vec3(60, 40, 0)));")), dollFiles(atHome),
+                                       {{{50, 25}, "1", "pressed before"}, {{60, 41}, "1", "is found there"}, {{74, 37}, "Hand", "and what hangs from it beside it"}, {{50, 25}, "none", "and not in its old place"}, {{64, 25}, "none", "nor what hangs from it"}})) {
+        if (!near(seen->at(pressFrom(1), {60, 41}), kGreen) || !near(seen->at(pressFrom(1), {74, 37}), kBlue)) harnessFailure("the part is not drawn where the script put it");
+    }
+    // The figure's x goes down the picture, and so does its y to the left: Trunk is above, Hand below and on its side.
+    if (const auto seen = checkPresses("a figure mirrored and turned", doll(1, kAt50 + R"(, "scale": "-1 1 1", "angles": "0 0 1.5707963")" + listens()), dollFiles(atHome),
+                                       {{{57, 47}, "Trunk", "a bone is found where it is drawn"}, {{53, 11}, "Hand", "another, lying on its side"}, {{50, 39}, "none", "not where it would be without the mirror"}, {{70, 25}, "none", "nor without the turn"}})) {
+        if (!near(seen->at(2, {57, 47}), kRed) || !near(seen->at(2, {53, 11}), kBlue)) harnessFailure("the mirrored figure is not drawn where it was worked out to be");
+    }
+    for (const auto& [size, name] : {std::pair{"0, 0, 0", "a bone scaled to nothing"}, std::pair{"0, 1, 1", "a bone without a width"}}) {
+        if (const auto seen = checkPresses(name, doll(1, kAt50 + listens(std::format("thisLayer.setBoneTransform(1, Mat4.compose(new Vec3(50, 25, 0), new Vec3(0, 0, 0), new Vec3({})));", size))), dollFiles(atHome),
+                                           {{{50, 25}, "none", "a press where it is finds none"}, {{27, 28}, "Trunk", "another is found beside it"}, {{64, 25}, "none", "nor is what hangs from it found"}})) {
+            if (!near(seen->at(pressFrom(0), {50, 25}), kClear)) harnessFailure("the flat bone is seen");
+        }
+    }
+    // A figure half as large on a group attached to grip, 10 below it in its space, which lies on its side: its middle at 42 34, its x up, its y to the left.
+    const std::string group = R"({"id": 2)" + kOnGrip + "}", below = doll(3, R"(, "parent": 2, "origin": "-10 0 0", "scale": "0.5 0.5 1")" + listens());
+    if (const auto seen = checkPresses("a figure below an attached layer", listOf({doll(1, kAt50 + kAnimated), group, below}), dollFiles(raised),
+                                       {{{43.5, 41}, "Hand", "a bone is found where it is drawn"}, {{42, 34}, "1", "the bone without a name"}, {{42, 24}, "Trunk", "the bone at its other end"}, {{47, 25}, "none", "not where it would be without the point"}})) {
+        if (!near(seen->at(2, {43.5, 41}), kBlue) || !near(seen->at(2, {42, 24}), kRed)) harnessFailure("the figure below an attached layer is not drawn where it was worked out to be");
+    }
+}
+
+// GOAL (P4.772): a picture or a text attached to a point of a figure, and what is below an attached layer, hears a press, the pointer coming and going, and where on it it was pressed, where it is drawn, also while the figure moves, where a script put the bone, and where the figure is mirrored and turned; not where it would be without that point.
+//       What an attached composition layer cuts off is not pressed.
+// WHY-THIS-SHAPE: the point lies away from the figure's middle on a bone that is turned a quarter round, and the picture is not square, so a point left out, taken without its bone or without the turn is another place. That it is drawn where it was worked out to be is looked at in the picture; each wrong place is pressed too.
+// CONTROL: control_batch.sh 2027-01-01 (T93b), Lavapipe, restored green, --phase attachedPressed, each row below "FAIL: <the picture>: <the row>". backend/daemon/we_scripts/script_library.js: Layer's world place without the point (a_point) -> every row that is pressed where it is drawn or would be without the point, with where on it and the pointer's coming and going; without the scale (a_scale) -> "... not where it would be without the mirror"; seenAt() passing over the layer that cuts it off (a_cut) -> "... not where the layer cuts it off".
+//       backend/daemon/we_render/scene_renderer.cpp: pose() telling the point without its turn (a_turn) -> "... not where it would be without the bone's turn", or where it is without what scripts set (a_unset) -> "... not where the part was"; pinnedForScripts() not asking for the layers above (a_own) -> the rows below an attached layer and in a composition layer.
+//       backend/daemon/we_scripts/scene_scripts.cpp pins() taking the first place only (a_once) -> "... whose figure moves: is pressed where it is now" and "... not where it was".
+void attachedPressed()
+{
+    const std::string listens = byScript(hearing()), carrier = doll(1, kAt50 + kAnimated);
+    const auto picture = [&](const std::string& more) { return R"({"id": 3, "image": "models/white.json", "size": "10 6")" + more + listens + "}"; };
+    const auto drawnAt = [](const std::optional<Pressing>& seen, const Spot& there, Rgba colour, const Spot& notThere, const std::string& name) {
+        if (seen && (!near(seen->at(2, there), colour) || near(seen->at(2, notThere), colour))) harnessFailure(name + " is not drawn where it was worked out to be");
+    };
+    // At 42 44, 6 wide and 10 high, its top on the left.
+    {
+        const std::string name = "an attached picture";
+        const auto seen = checkPresses(name, listOf({carrier, picture(kOnGrip)}), dollFiles(raised),
+                                       {{{41, 47}, "none", "is pressed where it is drawn"}, {{46.3, 45}, "nothing", "not where it would be without the bone's turn"}, {{50, 23}, "nothing", "nor where it would be without the point"}});
+        drawnAt(seen, {41, 47}, kWhite, {50, 23}, name);
+        if (!seen) return;
+        // 1 to the left of its middle and 3 above it, which on the layer is 3 to the right and 1 up.
+        const auto local = seen->local(pressFrom(0));
+        checkLimbs(local && std::hypot((*local)[0] - 8, (*local)[1] - 2) < 0.3, name + ": its script is told where on it it was pressed", local ? std::format("{:.2f}, {:.2f} and not 8, 2", (*local)[0], (*local)[1]) : "nothing told");
+        checkLimbs(seen->heard(Entered, pressFrom(0)) == "none" && seen->heard(Left, pressFrom(0)) == "nothing" && seen->heard(Left, pressFrom(1)) == "none" && seen->heard(Entered, pressFrom(1)) == "nothing" && seen->heard(Entered, pressFrom(2)) == "nothing", name + ": the pointer comes and goes where it is drawn",
+                   std::format("came {}, went {}; then went {}, came {}; then came {}", seen->heard(Entered, pressFrom(0)), seen->heard(Left, pressFrom(0)), seen->heard(Left, pressFrom(1)), seen->heard(Entered, pressFrom(1)), seen->heard(Entered, pressFrom(2))));
+    }
+    {
+        const std::string name = "an attached text", text = R"({"id": 3, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4)" + kOnGrip + listens + "}";
+        drawnAt(checkPresses(name, listOf({carrier, text}), dollFiles(raised), {{{42, 44}, "none", "is pressed where it is drawn"}, {{50, 23}, "nothing", "not where it would be without the point"}}), {42, 44}, kWhite, {50, 23}, name);
+    }
+    {
+        // 14 to the left of the point in its space, which is down: at 42 30.
+        const std::string name = "a picture below an attached layer";
+        drawnAt(checkPresses(name, listOf({carrier, R"({"id": 2)" + kOnGrip + "}", picture(R"(, "parent": 2, "origin": "-14 0 0")")}), dollFiles(raised), {{{41, 33}, "none", "is pressed where it is drawn"}, {{37.5, 23}, "nothing", "not where it would be without the point"}}), {41, 33}, kWhite, {37.5, 23}, name);
+    }
+    {
+        // The composition layer at 42 36, 6 wide and 10 high, and the picture 6 above that, turned over by its effect.
+        const std::string name = "a picture in an attached composition layer", holder = R"({"id": 10, "image": "models/behind.json", "parent": 1, "attachment": "grip", "origin": "-8 0 0", "size": "10 6")" + kNoCopy + withEffects(effected("invert")) + "}";
+        const auto seen = checkPresses(name, listOf({carrier, holder, picture(R"(, "parent": 10, "origin": "6 0 0")")}), dollFiles(raised),
+                                       {{{42, 39}, "none", "is pressed where it is drawn"}, {{42, 44}, "nothing", "not where the layer cuts it off"}, {{45, 25}, "nothing", "nor where it would be without the point"}});
+        drawnAt(seen, {42, 39}, kBlack, {42, 44}, name);
+    }
+    {
+        // Bone 1 goes right by half a unit a frame: the picture is at 67 33 as it is pressed first, in frame 6, and at 92 33 in frame 56.
+        const std::string name = "an attached picture whose figure moves", moving = listOf({carrier, picture(kOnGrip)});
+        std::vector<PointTo> trail;
+        addPress(trail, 4, {67, 33}), addPress(trail, 44, {67, 33}), addPress(trail, 54, {92, 33});
+        const auto seen = pressing(moving, dollFiles([](std::uint32_t frame) { return MdlKey{20 + float(frame), 0, 0}; }), trail, 64);
+        if (!seen) return;
+        if (!near(seen->at(6, {67, 33}), kWhite) || !near(seen->at(56, {92, 33}), kWhite) || !near(seen->at(46, {67, 33}), kClear)) harnessFailure("the picture does not move with the figure as it was worked out to");
+        checkLimbs(seen->heard(Down, 4) == "none" && seen->heard(Down, 54) == "none", name + ": is pressed where it is now", std::format("at first {}, later {}", seen->heard(Down, 4), seen->heard(Down, 54)));
+        checkLimbs(seen->heard(Down, 44) == "nothing", name + ": not where it was", seen->heard(Down, 44));
+    }
+    {
+        // Bone 1 at 60 30, Hand at 74 30 and the point at 74 38.
+        const std::string name = "a picture attached to a part a script put elsewhere", put = byScript("export function update(value) { thisLayer.setBoneTransform(1, Mat4.fromTranslation(new Vec3(60, 30, 0))); return value; }");
+        drawnAt(checkPresses(name, listOf({doll(1, kAt50 + put), picture(kOnGrip)}), dollFiles(raised), {{{78, 40}, "none", "is pressed where it is drawn"}, {{64, 33}, "nothing", "not where the part was"}}), {78, 40}, kWhite, {64, 33}, name);
+    }
+    {
+        // A place x, y of the figure is at 50 - y, 25 - x: the point, -8 19 in the figure, at 31 33, and 3 to the right and 1 up on the picture at 28 34.
+        const std::string name = "a picture attached to a figure mirrored and turned", turned = doll(1, kAt50 + kAnimated + R"(, "scale": "-1 1 1", "angles": "0 0 1.5707963")");
+        const auto seen = checkPresses(name, listOf({turned, picture(kOnGrip)}), dollFiles(raised), {{{28, 34}, "none", "is pressed where it is drawn"}, {{28, 16}, "nothing", "not where it would be without the mirror"}, {{48, 21}, "nothing", "nor where it would be without the point"}});
+        drawnAt(seen, {28, 34}, kWhite, {48, 21}, name);
+        const auto local = seen ? seen->local(pressFrom(0)) : std::nullopt;
+        if (seen) checkLimbs(local && std::hypot((*local)[0] - 8, (*local)[1] - 2) < 0.3, name + ": its script is told where on it it was pressed", local ? std::format("{:.2f}, {:.2f} and not 8, 2", (*local)[0], (*local)[1]) : "nothing told");
+    }
+}
+
 // GOAL (P4.670): a video whose file says it is forty times as long as it is, or less than a third, still moves twelve seconds on, and no frame takes long.
 // WHY-THIS-SHAPE: how it moves on is not stated here, only that new pictures go on coming: the frames come about ten times as fast as they would, so a file opened again stands for some of them. Five seconds for one frame is no measure of speed but of a wait that does not end.
 // CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, --phase videoLengths, backend/daemon/we_render/scene_video.cpp: an end before the one the file states taken for a failure -> "40 times as long: it goes on playing"; a picture after it likewise -> "0.3 times as long: it goes on playing"; one wait of six seconds -> "0.3 times as long: no frame waits ...".
@@ -13729,10 +14385,11 @@ int main(int argc, char** argv)
         {"ropeDrawing", ropeDrawing}, {"ropeCurve", ropeCurve}, {"ropeRefract", ropeRefract}, {"ropeLimits", ropeLimits}, {"ropeFacing", ropeFacing},
         {"childDrawing", childDrawing}, {"childOneDraw", childOneDraw}, {"childSizes", childSizes}, {"childRest", childRest}, {"childFollows", childFollows},
         {"lentPlaces", lentPlaces}, {"lentOrders", lentOrders}, {"lentWords", lentWords}, {"lentStyled", lentStyled}, {"lentBudget", lentBudget}, {"trailSpan", trailSpan},
-        {"gapsSaid", gapsSaid}, {"gapsSilent", gapsSilent}, {"gapsSwinging", gapsSwinging}, {"gapsShared", gapsShared}, {"gapsCrowded", gapsCrowded},
+        {"gapsSaid", gapsSaid}, {"gapsSilent", gapsSilent}, {"gapsSwinging", gapsSwinging}, {"gapsReaching", gapsReaching}, {"gapsShared", gapsShared}, {"gapsCrowded", gapsCrowded},
         {"anchorSides", anchorSides}, {"anchorChildren", anchorChildren}, {"anchorScreens", anchorScreens}, {"gapsOverTime", gapsOverTime}, {"gapsLent", gapsLent},
         {"childUnseen", childUnseen}, {"childScripts", childScripts}, {"childHidden", childHidden},
         {"puppetBending", puppetBending}, {"puppetPosed", puppetPosed}, {"puppetTiming", puppetTiming}, {"puppetLayered", puppetLayered}, {"puppetSwinging", puppetSwinging},
+        {"bonesHeld", bonesHeld}, {"bonesPushed", bonesPushed}, {"bonesReset", bonesReset}, {"bonesOrder", bonesOrder}, {"bonesCopied", bonesCopied}, {"bonesPressed", bonesPressed}, {"attachedPressed", attachedPressed},
         {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime}, {"soundShader", soundShader},
         {"stageValues", stageValues}, {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},
         {"scrollShader", scrollShader}, {"effectPasses", effectPasses}, {"effectSettings", effectSettings},

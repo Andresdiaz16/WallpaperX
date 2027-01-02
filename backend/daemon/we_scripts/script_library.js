@@ -11,6 +11,9 @@
 //   native.run(id, playing, from, at, rate, once)  how something plays (Playback, we_compat/playback.h), into the answer as change() does
 //   native.particles(id, playing, clears, asked)  whether a particle layer runs (ParticleRun, we_compat/particle_motion.h), as run() does
 //   native.sounds(id, phase, starts)  what a sound layer is to do (SoundRun, we_compat/scene_values.h), as run() does
+//   native.bone(layer, bone, inScene, place)  where a puppet's bone is this frame, twelve numbers; and
+//   native.push(layer, bone, resets, by)  that its physics is reset; or else pushed, by six numbers, which a reset has as zeros (ScriptBones,
+//                                    scene_scripts.h); both by places in the scene and the skeleton
 //   native.playhead(length, fps, mode, stepped, playing, from, at, rate, seconds, once)
 //                                    where that then is, as the drawing has it: [frame, place, since, ended, ends, nextEnd] of a Playhead
 //   native.note(kind, script, text)  for the daemon's log: kind as ScriptNote::Kind, script -1 for none
@@ -914,6 +917,135 @@
     };
 
     const WORLD = Symbol('world');
+
+    // kMaxScriptBoneNumber (script_protocol.h).
+    const MOST_OF_BONE = 1e9;
+    const bearable = (numbers) => numbers.every((n) => Math.abs(n) <= MOST_OF_BONE);
+    const placed = (rows) => new Mat4([0, 3, 6, 9].flatMap((at, column) => [rows[at], rows[at + 1], rows[at + 2], column === 3 ? 1 : 0]));
+    // The bones of an image layer's puppet, by index: as the daemon last told them, in the frame drawn last, with what scripts set of them in this one.
+    class Skeleton {
+        #layer;
+        #middle;
+        #told;
+        // Where the bones' space lies in the scene, and the values of the layers that has it there: whatever moves one gives it another.
+        #space = null;
+        #by = [];
+        // By bone: where a script set it, { inScene, place }.
+        #sets = new Map();
+        // What is asked of their physics, in the order of the calls: { bone, by }, `by` null for a reset. And by bone that one of them which a further
+        // push adds to: none from before a reset of any, as that may reset it too.
+        #asked = [];
+        #pushed = new Map();
+        // Each one's place in the scene, as far as it was asked for. None whose parent's was not, but for one set there.
+        #scene = [];
+        constructor(layer, place, middle, bones) {
+            Object.assign(this, { place, names: bones.map(([name]) => name), parents: bones.map(([, parent]) => parent), boxes: bones.map(([, , , box]) => box) });
+            this.#layer = layer;
+            this.#middle = middle;
+            this.#told = bones.map(([, , rows]) => rows);
+        }
+        stand(rows) {
+            this.#told = rows;
+            this.#scene = [];
+        }
+        // A frame: bones go back to their animation.
+        begin() {
+            if (this.#sets.size > 0) this.#scene = [];
+            this.#sets.clear();
+        }
+        // -1 for none. INFERRED: of one without a name, its index as text too, as an event's hitBox has it.
+        index(bone) {
+            const named = typeof bone === 'string' && bone !== '' ? this.names.indexOf(bone) : -1;
+            const index = named >= 0 || bone === '' ? named : typeof bone === 'string' || typeof bone === 'number' ? Number(bone) : -1;
+            return Number.isInteger(index) && index >= 0 && index < this.names.length ? index : -1;
+        }
+        // Before #space or #scene is read: they hold while the layer stands.
+        #follow() {
+            const by = [];
+            for (let at = this.#layer; at; at = at.getParent()) by.push(at.info.pin, ...['origin', 'angles', 'scale'].map((name) => at[FIELDS].get(name)?.value));
+            if (this.#space !== null && by.every((value, i) => value === this.#by[i])) return;
+            this.#by = by;
+            this.#space = this.#layer[WORLD]().translate(new Vec3(...this.#middle, 0));
+            this.#scene = [];
+        }
+        #above(bone) { return this.parents[bone] >= 0 ? this.#sceneOf(this.parents[bone]) : this.#space; }
+        #sceneOf(bone) {
+            const set = this.#sets.get(bone);
+            return this.#scene[bone] ??= set?.inScene ? set.place : this.#above(bone).multiply(this.#localOf(bone));
+        }
+        #localOf(bone) {
+            const set = this.#sets.get(bone);
+            if (set === undefined) return placed(this.#told[bone]);
+            return set.inScene ? this.#above(bone).inverse().multiply(set.place) : set.place;
+        }
+        scene(bone) {
+            if (bone < 0) return new Mat4();
+            this.#follow();
+            return this.#sceneOf(bone);
+        }
+        local(bone) {
+            if (bone < 0) return new Mat4();
+            if (this.#sets.get(bone)?.inScene) this.#follow();
+            return this.#localOf(bone);
+        }
+        // One that is no place, as a script makes by dividing by nothing, is not taken.
+        set(bone, inScene, place) {
+            if (bone < 0 || !(place instanceof Mat4) || !bearable(place.m)) return;
+            this.#sets.set(bone, { inScene, place: place.copy() });
+            delete this.#scene[bone];
+            for (let i = bone + 1; i < this.parents.length; ++i) if (this.parents[i] >= 0 && this.#scene[this.parents[i]] === undefined) delete this.#scene[i];
+        }
+        // '' for all.
+        #named(which) { return which === '' ? [...this.names.keys()] : [this.index(which)].filter((bone) => bone >= 0); }
+        push(which, directional, angular) {
+            const by = [directional, angular].flatMap((v, turns) => ['x', 'y', 'z'].map((a) => (Number(v?.[a]) || 0) * (turns ? DEG : 1)));
+            for (const bone of this.#named(which)) {
+                const so = this.#pushed.get(bone);
+                const now = { bone, by: by.map((n, i) => n + (so?.by[i] ?? 0)) };
+                if (!bearable(now.by)) continue;
+                if (so) so.by = now.by;
+                else this.#pushed.set(bone, this.#asked[this.#asked.push(now) - 1]);
+            }
+        }
+        reset(which) {
+            const bones = new Set(this.#named(which));
+            this.#asked = this.#asked.filter(({ bone }) => !bones.has(bone));
+            this.#pushed.clear();
+            for (const bone of bones) this.#asked.push({ bone, by: null });
+        }
+        // Whether any is held, which the next frame has to say anew. What the answer has no room for is lost; and what is asked of a layer a script
+        // made, whose place is none the daemon knows.
+        answer() {
+            const drawn = layers[this.place] === this.#layer;
+            if (drawn) this.#tell();
+            this.#asked = [];
+            this.#pushed.clear();
+            return drawn && this.#sets.size > 0;
+        }
+        #tell() {
+            for (const bone of [...this.#sets.keys()].sort((a, b) => a - b)) {
+                const { inScene, place } = this.#sets.get(bone);
+                native.bone(this.place, bone, inScene, place.m.filter((_, i) => i % 4 !== 3));
+            }
+            for (const { bone, by } of this.#asked) if (by?.some((n) => n !== 0) ?? true) native.push(this.place, bone, by === null, by ?? [0, 0, 0, 0, 0, 0]);
+        }
+        // The bone whose box that point of the scene is seen in, whatever its depth, as an event names it; one seen edge on is in none.
+        // INFERRED: of several the last, which is drawn over the others.
+        at(point) {
+            this.#follow();
+            for (let bone = this.boxes.length - 1; bone >= 0; --bone) {
+                if (this.boxes[bone] === null) continue;
+                const [left, bottom, right, top] = this.boxes[bone];
+                const { m } = this.#sceneOf(bone);
+                const over = point.x - m[12], up = point.y - m[13], size = m[0] * m[5] - m[1] * m[4];
+                const x = (over * m[5] - up * m[4]) / size, y = (up * m[0] - over * m[1]) / size;
+                if (size !== 0 && x >= left && x <= right && y >= bottom && y <= top) return this.names[bone] || String(bone);
+            }
+            return undefined;
+        }
+    }
+    const skeletons = [];
+
     class Layer extends SceneItem {
         constructor(info) {
             super(info.name);
@@ -931,10 +1063,10 @@
         rotateObjectSpace(angles) {
             this.angles = Mat4.fromEuler(this.angles).multiply(Mat4.fromEuler(new Vec3(angles).divide(DEG))).extractEuler();
         }
+        // In the scene, as the last frame had the point it is pinned to, if it is, and everything else as it stands now.
         [WORLD]() {
-            const own = Mat4.compose(this.origin, this.angles, this.scale);
-            const parent = this.getParent();
-            return parent ? parent[WORLD]().multiply(own) : own;
+            const own = Mat4.compose(this.origin, this.angles, this.scale), { pin } = this.info;
+            return this.getParent()?.[WORLD]().multiply(pin ? pin.multiply(own) : own) ?? own;
         }
         // Its own place, not the attachment's.
         getAttachmentIndex() { return standIn(this, 'getAttachmentIndex()', -1); }
@@ -961,6 +1093,8 @@
         constructor(info) {
             super(info);
             unheard(this, 'alignment', info.alignment);
+            Object.defineProperty(this, 'skeleton', { value: info.bones ? new Skeleton(this, layers.length, info.middle, info.bones) : null });
+            if (this.skeleton) skeletons.push(this.skeleton);
             Object.defineProperty(this, 'animationLayers', { value: info.animationLayers.map((layer) => new AnimationLayer(layer)) });
         }
         // That of a sheet there was no room for is a still picture's, which is told.
@@ -980,19 +1114,24 @@
         createAnimationLayer(animation) { return standIn(this, 'createAnimationLayer()', animationLayerOf(animation)); }
         playSingleAnimation(animation) { return standIn(this, 'playSingleAnimation()', animationLayerOf(animation)); }
         destroyAnimationLayer() { return standIn(this, 'destroyAnimationLayer()', false); }
-        getBoneCount() { return standIn(this, 'getBoneCount()', 0); }
-        getBoneIndex() { return standIn(this, 'getBoneIndex()', -1); }
-        getBoneParentIndex() { return standIn(this, 'getBoneParentIndex()', -1); }
-        getBoneTransform() { return standIn(this, 'getBoneTransform()', new Mat4()); }
-        getLocalBoneTransform() { return standIn(this, 'getLocalBoneTransform()', new Mat4()); }
-        getLocalBoneAngles() { return standIn(this, 'getLocalBoneAngles()', new Vec3()); }
-        getLocalBoneOrigin() { return standIn(this, 'getLocalBoneOrigin()', new Vec3()); }
-        setBoneTransform() { lacks(this, 'setBoneTransform()'); }
-        setLocalBoneTransform() { lacks(this, 'setLocalBoneTransform()'); }
-        setLocalBoneAngles() { lacks(this, 'setLocalBoneAngles()'); }
-        setLocalBoneOrigin() { lacks(this, 'setLocalBoneOrigin()'); }
-        applyBonePhysicsImpulse() { lacks(this, 'applyBonePhysicsImpulse()'); }
-        resetBonePhysicsSimulation() { lacks(this, 'resetBonePhysicsSimulation()'); }
+        // Of a layer without a puppet, and of a bone it does not have, as a bone that lies at the origin and does not move.
+        getBoneCount() { return this.skeleton?.names.length ?? 0; }
+        getBoneIndex(name) { return this.skeleton?.index(name) ?? -1; }
+        getBoneParentIndex(bone) { return this.skeleton?.parents[this.skeleton.index(bone)] ?? -1; }
+        getBoneTransform(bone) { return this.skeleton?.scene(this.skeleton.index(bone)).copy() ?? new Mat4(); }
+        getLocalBoneTransform(bone) { return this.skeleton?.local(this.skeleton.index(bone)).copy() ?? new Mat4(); }
+        // In radians, where a layer's are in degrees.
+        getLocalBoneAngles(bone) { return this.getLocalBoneTransform(bone).extractEuler().multiply(DEG); }
+        getLocalBoneOrigin(bone) { return this.getLocalBoneTransform(bone).translation(); }
+        setBoneTransform(bone, transform) { this.skeleton?.set(this.skeleton.index(bone), true, transform); }
+        setLocalBoneTransform(bone, transform) { this.skeleton?.set(this.skeleton.index(bone), false, transform); }
+        setLocalBoneAngles(bone, angles) {
+            const { translation, scale } = this.getLocalBoneTransform(bone).decompose();
+            this.setLocalBoneTransform(bone, Mat4.compose(translation, new Vec3(angles).divide(DEG), scale));
+        }
+        setLocalBoneOrigin(bone, origin) { this.setLocalBoneTransform(bone, this.getLocalBoneTransform(bone).translation(new Vec3(origin))); }
+        applyBonePhysicsImpulse(bone, directional, angular) { this.skeleton?.push(bone, directional, angular); }
+        resetBonePhysicsSimulation(bone = '') { this.skeleton?.reset(bone); }
         getBlendShapeIndex() { return standIn(this, 'getBlendShapeIndex()', -1); }
         getBlendShapeWeight() { return standIn(this, 'getBlendShapeWeight()', 0); }
         setBlendShapeWeight() { lacks(this, 'setBlendShapeWeight()'); }
@@ -1804,6 +1943,8 @@
     let cursorLayers = [];
     let hovered = [];
     let pressed = null;
+    // And which bone of each, by CursorEvent's hitBox, until the next press.
+    let pressedOn = new Map();
     // The pointer is over the screen, as the layers last heard; and where it was then, in the scene.
     let present = false;
     let heardAt = null;
@@ -1819,15 +1960,17 @@
     // text layer reacts anywhere within its bounds, transparent parts too, and hidden ones -- items hide the layers they
     // catch the pointer with. Where it is drawn: the camera parallax moves
     // a layer without a parent by the pointer's `shift` times its depth, and those within it with it.
-    const placeOn = (layer, world) => {
-        const { size: [w, h] = [0, 0], corner: [x0, y0] = [0, 0] } = layer.info;
+    const drawnAt = (layer, world) => {
         let root = layer;
         for (let parent = root.getParent(); parent !== null; parent = parent.getParent()) root = parent;
         const depth = root.parallaxDepth;
         const shift = cursor.shift;
         const [across, up] = keptToSide(layer);
-        const drawn = new Vec3(world.x - shift.x * depth.x - across, world.y - shift.y * depth.y - up, 0);
-        const local = layer[WORLD]().inverse().transformPoint(drawn);
+        return new Vec3(world.x - shift.x * depth.x - across, world.y - shift.y * depth.y - up, 0);
+    };
+    const placeOn = (layer, world) => {
+        const { size: [w, h] = [0, 0], corner: [x0, y0] = [0, 0] } = layer.info;
+        const local = layer[WORLD]().inverse().transformPoint(drawnAt(layer, world));
         const at = new Vec3(local.x - x0, y0 + h - local.y, 0);
         return { at, inside: at.x >= 0 && at.x <= w && at.y >= 0 && at.y <= h };
     };
@@ -1847,11 +1990,11 @@
     // way to an animation that plays, as items have a small layer follow the pointer to hear of its every move. The handlers
     // still run before timers, tweens and update(), which so have the last word on the frame.
     let toHear;
-    // The cursor events of the state the pointer went to next, as [layer, event, world, place on the layer], in order: worked out
+    // The cursor events of the state the pointer went to next, as [layer, event, world, place on the layer, bone], in order: worked out
     // against the layers as they stand, told later (tellPointer()).
     const eventsOf = (state) => {
         const heard = [];
-        const to = (layer, event, world) => heard.push([layer, event, world, placeOn(layer, world).at]);
+        const to = (layer, event, world) => heard.push([layer, event, world, placeOn(layer, world).at, pressed !== null || event === 'cursorUp' || event === 'cursorClick' ? pressedOn.get(layer) : undefined]);
         const hover = (over, world) => {
             for (const layer of hovered) if (!over.includes(layer)) to(layer, 'cursorLeave', world);
             for (const layer of over) if (!hovered.includes(layer)) to(layer, 'cursorEnter', world);
@@ -1878,6 +2021,7 @@
         if (state.down && pressed === null) {
             // Arriving with the button down, it went down elsewhere, or before the scene was told: on no layer.
             pressed = arrived ? [] : over;
+            pressedOn = new Map(pressed.map((layer) => [layer, layer.skeleton?.at(drawnAt(layer, world))]));
             for (const layer of pressed) to(layer, 'cursorDown', world);
         } else if (!state.down && pressed !== null) {
             const downOn = pressed;
@@ -1891,10 +2035,10 @@
     // `input` showing the state heard of meanwhile.
     const tellPointer = (state, heard) => {
         aim(state);
-        for (const [layer, event, world, at] of heard) {
+        for (const [layer, event, world, at, hitBox] of heard) {
             for (const script of scripts) {
                 const fn = script.layer === layer ? handlerOf(script, event) : undefined;
-                if (fn) call(script, fn, watched(A.event, { worldPosition: new Vec3(world.x, world.y, 0), localPosition: at.copy() }));
+                if (fn) call(script, fn, watched(A.event, { worldPosition: new Vec3(world.x, world.y, 0), localPosition: at.copy(), hitBox }));
             }
         }
     };
@@ -1929,10 +2073,13 @@
         if (message?.storage) tellStorage(message.storage);
         for (const buffers of audio) hear(buffers);
         if (first) build(message.scene);
+        for (const [place, bones] of message?.bones ?? []) layers[place].skeleton.stand(bones);
+        for (const [place, point] of message?.pins ?? []) layers[place].info.pin = placed(point);
         for (const [place, corner, size] of message?.boxes ?? []) Object.assign(layers[place].info, { corner, size });
-        // With the boxes the last frame drew, before anything moves the layers from where it did.
+        // With the boxes the last frame drew and its bones, those scripts set among them, before anything moves the layers from where it did.
         const heard = toHear === undefined ? null : [toHear, eventsOf(toHear)];
         toHear = undefined;
+        for (const skeleton of skeletons) skeleton.begin();
         // Before anything a script does moves it or adds to those who hear of it.
         const ended = runs.filter((run) => run.video && run.came()).flatMap(({ heard }) => [...heard]);
         if (message?.pictures) showPictures(message.pictures);
@@ -1977,7 +2124,8 @@
         let sent = 0;
         while (sent < dirty.length && dirty[sent].answer()) ++sent;
         dirty = dirty.slice(sent);
-        if (toHear !== undefined || dirty.length > 0 || scripts.some((script) => typeof script.exports.update === 'function')) return seconds;
+        const holds = skeletons.filter((skeleton) => skeleton.answer()).length > 0;
+        if (toHear !== undefined || holds || dirty.length > 0 || scripts.some((script) => typeof script.exports.update === 'function')) return seconds;
         let next = Infinity;
         for (const timer of timers) next = Math.min(next, timer.due);
         for (const tween of tweens) next = Math.min(next, Math.max(tween.begin, seconds));

@@ -297,6 +297,8 @@ public:
     SceneScripts* scripts() const { return m_scripts.get(); }
     // Tells them the box of each text whose size they go by, as its values stand at time(): called before each SceneScripts::update().
     void tellTextBoxes();
+    // Forgets what scripts pushed of puppets not seen, as no frame need come to take it: called after every answer, by whose values they are seen or not.
+    void dropUnseenPushes();
     // What runs in it, for another renderer of the scene to go on with.
     void handOn(SceneScripting& to) const;
     // The scene time that has been run for, on which none of that has anything left to do.
@@ -785,8 +787,10 @@ private:
     // Every node's transform and visibility, every sprite sheet's frame and every puppet's bones, unless m_posed.
     void pose();
     void posePuppet(PuppetLayer& puppet, const Moment& at);
-    // The same of one whose bones swing, by where pose() put its layer.
+    // The same of one whose bones swing or are for scripts, by where pose() put its layer.
     void swingPuppet(PuppetLayer& puppet, const Node& node, const PuppetSwing::Air& air);
+    // `places` in its parent's space each, but for the bones scripts set. `space`: the bones' in the scene.
+    std::vector<PuppetMatrix> asScripted(const PuppetLayer& puppet, const PuppetMatrix& space, std::vector<PuppetMatrix> places) const;
     void placeBones(PuppetLayer& puppet, std::span<const PuppetMatrix> local);
     // Every particle system brought to time(), those of hidden layers too, so that they are found where they would be once shown.
     void stepParticles(const Moment& at);

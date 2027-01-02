@@ -1388,7 +1388,7 @@ std::expected<Scene, std::string> readPuppetScene(const std::string& mdl, const 
 //       seen to be read from its right place.
 // CONTROL: control_batch.sh 2026-12-30 (T89b), each restored green, --phase puppetAnimations, backend/daemon/we_compat/puppet.cpp animations(): what follows the last read too (m_last) -> "FAIL: a puppet with damage after its last animation is read whole" and "... nothing
 //       after ..."; events not passed over (m_events) -> "... events between two animations is read whole"; going on from those that do not read (m_guess) -> "... events that do not read between two animations is hidden and listed with the one at fault"; the version
-//       asked before there is an animation (m_empty) -> "... a list without animations, of a version not read is read whole", not at all (m_version) -> "... an animation of a version not read is hidden ...".
+//       asked before there is an animation (m_empty) -> "... a list without animations, of a version not read is read whole", not at all (m_version) -> "... an animation of a version not read is hidden ...". All again 2027-01-01, T93c.
 void puppetAnimations()
 {
     using namespace wallpaperx::testing::puppet_file;

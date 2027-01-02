@@ -61,6 +61,8 @@ struct PuppetBone {
     PuppetMatrix unbound{};
     // Nothing for one that only its animations move.
     std::optional<BoneSwing> swing;
+    // What scripts ask for it by; mostly empty.
+    std::string name;
     bool operator==(const PuppetBone&) const = default;
 };
 

@@ -184,6 +184,19 @@ struct Flow {
     }
 };
 
+// The turns about x, then y, then z that take the axes of `from` to those of `to`, whatever either is scaled by.
+Vec turnsBetween(const PuppetMatrix& from, const PuppetMatrix& to)
+{
+    std::array<Vec, 3> turn{};
+    for (std::size_t column = 0; column < 12; column += 4) {
+        const Vec was = wayOf({from[column], from[column + 1], from[column + 2]}, {}), is = wayOf({to[column], to[column + 1], to[column + 2]}, {});
+        for (std::size_t c = 0; c < 3; ++c) turn[c] = turn[c] + is * was[c];
+    }
+    return {std::atan2(turn[1][2], turn[2][2]), std::asin(std::clamp(-turn[0][2], -1.0, 1.0)), std::atan2(turn[0][1], turn[0][0])};
+}
+
+std::size_t placeIn(const std::vector<std::size_t>& bones, std::size_t bone) { return std::size_t(std::ranges::find(bones, bone) - bones.begin()); }
+
 double gust(double seconds, std::size_t part)
 {
     const double t = seconds - kGustApart * double(part);
@@ -210,7 +223,7 @@ BoneSettings readBoneSettings(std::string_view json)
     if (json.empty()) return {};
     // Some twenty numbers: one that is far longer than any is not read.
     const auto written = json.size() <= kMaxScenePartBytes ? parseJsonDocument(json, "a bone's settings") : std::unexpected(std::string());
-    if (!written || !written->is_object()) return {std::nullopt, true};
+    if (!written || !written->is_object()) return {.swing = std::nullopt, .leftOut = true};
     Settings read(*written);
     const bool springs = read.on("se", false), rigid = read.on("re", false), chain = read.on("ik", false);
     BoneSwing swing;
@@ -234,7 +247,7 @@ BoneSettings readBoneSettings(std::string_view json)
     const std::size_t depth = std::size_t(read.number("ikd", 0, double(kMaxPuppetBones), 2));
     const bool hangs = read.on("ikg", true), stretches = read.on("ikse", true), free = read.on("ikce", false), rope = read.on("ikcp", false);
     const double friction = read.number("rf", 0, kMostFriction, 0);
-    // Of inverse kinematics; what the last is, is not known.
+    // Of inverse kinematics; what the last is, is not known. INFERRED: these alone ask for nothing, as the limb's last bone has `ik`.
     for (const char* key : {"ikr", "ikrd", "ikrmin", "ikrmax"}) read.known(key);
     const bool usual = read.number("ikcpn", -kMostKept, kMostKept, 1) == 1;
     BoneSettings out{.swing = std::nullopt, .leftOut = read.odd()};
@@ -243,14 +256,15 @@ BoneSettings readBoneSettings(std::string_view json)
         const bool springy = swing.turn && (swing.turn->stiffness > 0 || swing.turn->axes[0] || swing.turn->axes[1]);
         constexpr double kRounded = 1e-4;
         const bool limited = swing.limits && ((*swing.limits)[0][2] > -pi + kRounded || (*swing.limits)[1][2] < pi - kRounded);
-        // A limb that reaches for something is inverse kinematics, which no bone does here.
-        out.leftOut = out.leftOut || !rope || !usual || springy || swing.move || limited || swing.mostTorque;
+        out.reaches = !rope;
+        out.leftOut = out.leftOut || (rope && (!usual || springy || swing.move || limited || swing.mostTorque));
         swing.turn = swing.move = std::nullopt;
         if (rope) swing.rope = BoneSwing::Rope{depth, stretches && !free, free, hangs ? mass : 0, friction};
     } else {
-        // A joint of such a limb; or a motion of a kind that none of the three switches says.
+        // A motion of a kind that none of the three switches says is left out.
         const bool kind = springs || rigid;
-        out.leftOut = out.leftOut || free || (!kind && (swing.turn || swing.move));
+        out.reaches = free;
+        out.leftOut = out.leftOut || (!kind && (swing.turn || swing.move));
         if (!kind) swing.turn = swing.move = std::nullopt;
     }
     if (swing.turn || swing.move || swing.rope) out.swing = swing;
@@ -379,14 +393,13 @@ PuppetSwing::Pulls PuppetSwing::pullsOn(const Rope& rope, const Air& air) const
 PuppetSwing::PuppetSwing(std::vector<PuppetBone> given) : m_bones(std::move(given))
 {
     const std::vector<PuppetBone>& bones = m_bones;
-    std::vector<Moved> moved(bones.size());
-    m_inRope.resize(bones.size());
+    std::vector<Moved>& moved = m_moved;
+    moved.resize(bones.size());
     SwingPlan plan = swingPlan(bones);
     for (SwingPlan::Rope& each : plan.ropes) {
         const Rope& rope = m_ropes.emplace_back(Rope{.of = std::move(each)});
         for (std::size_t i = rope.own(); i < rope.of.bones.size(); ++i) {
             moved[rope.of.bones[i]] = {Moved::Kind::Rope, m_ropes.size() - 1};
-            m_inRope[rope.of.bones[i]] = true;
         }
     }
     for (const std::size_t bone : plan.free) {
@@ -441,13 +454,13 @@ PuppetSwing::PuppetSwing(std::vector<PuppetBone> given) : m_bones(std::move(give
     m_swung.resize(bones.size());
 }
 
-void PuppetSwing::advance(const Drive& drive)
+bool PuppetSwing::advance(const Drive& drive)
 {
     if (!finite(drive.layer) || !std::ranges::all_of(drive.local, [](const PuppetMatrix& m) { return finite(m); })) {
         m_was.reset();
         rest();
         std::ranges::copy(drive.local, m_swung.begin());
-        return;
+        return true;
     }
     const double elapsed = m_was ? drive.seconds - m_was->seconds : 0;
     if (!m_was || elapsed < -kLongestGap) {
@@ -456,7 +469,7 @@ void PuppetSwing::advance(const Drive& drive)
         // What a scene that stands is changed to moves them once it goes on: m_was still has how it was before.
         if (m_resting && !still(drive)) m_resting = false;
         place(drive.local);
-        return;
+        return false;
     } else if (elapsed > kLongestGap && !m_resting) {
         settle(drive);
     } else {
@@ -464,7 +477,7 @@ void PuppetSwing::advance(const Drive& drive)
         if (same && m_resting) {
             m_was->seconds = drive.seconds;
             place(drive.local);
-            return;
+            return true;
         }
         if (m_resting) {
             m_was->seconds = std::max(m_was->seconds, drive.seconds - kWakes);
@@ -492,22 +505,183 @@ void PuppetSwing::advance(const Drive& drive)
     }
     if (!sound()) begin(drive);
     m_was->seconds = drive.seconds;
+    take(drive);
+    show(drive.local);
+    return true;
+}
+
+void PuppetSwing::take(const Drive& drive)
+{
     m_was->layer = drive.layer;
     m_was->local.assign(drive.local.begin(), drive.local.end());
     m_was->animated = drive.animated;
     m_was->air = drive.air;
-    // Which leaves out the bones of ropes, but where nothing is animated.
-    place(drive.local);
-    if (!drive.animated) return;
-    for (const Rope& rope : m_ropes) {
-        for (std::size_t i = rope.own(); i < rope.of.bones.size(); ++i) {
-            const std::size_t bone = rope.of.bones[i];
-            const auto above = m_bones[bone].parent;
-            const auto back = rope.place.empty() ? std::nullopt : affineInverse(above ? m_scene[*above] : m_layer);
-            if (back) m_swung[bone] = product(*back, m_scene[bone]);
-            if (!back || !finite(m_swung[bone])) m_swung[bone] = drive.local[bone];
+}
+
+template <class Change> void PuppetSwing::change(std::size_t bone, Change&& of)
+{
+    const Moved& how = m_moved[bone];
+    if (!m_was || how.kind == Moved::Kind::Held) return;
+    const auto each = [&](std::vector<Free>& free, std::vector<Rope>& ropes) {
+        if (how.kind == Moved::Kind::Free) of(free[how.index]);
+        else of(ropes[how.index]);
+    };
+    each(m_free, m_ropes);
+    if (m_stepped) each(m_stepped->free, m_stepped->ropes);
+}
+
+PuppetSwing::Yields PuppetSwing::yields(std::size_t bone) const
+{
+    const Moved& how = m_moved[bone];
+    if (how.kind == Moved::Kind::Held) return {};
+    if (how.kind == Moved::Kind::Rope) {
+        const Rope& rope = m_ropes[how.index];
+        const std::size_t at = placeIn(rope.of.bones, bone);
+        return {rope.of.bones[rope.own()], at > 0 && at <= looseOf(rope), {}, true};
+    }
+    const BoneSwing& swing = *m_bones[bone].swing;
+    return {bone, swing.move && std::ranges::contains(swing.move->axes, true), swing.turn ? swing.turn->axes : std::array<bool, 3>{}};
+}
+
+PuppetMatrix PuppetSwing::sceneOf(std::optional<std::size_t> bone, std::span<const PuppetMatrix> places) const
+{
+    if (!bone) return m_layer;
+    PuppetMatrix out = places[*bone];
+    for (auto above = m_bones[*bone].parent; above; above = m_bones[*above].parent) out = product(places[*above], out);
+    return product(m_layer, out);
+}
+
+std::optional<std::size_t> PuppetSwing::looseAt(const Rope& rope, std::size_t bone) const
+{
+    const std::size_t at = placeIn(rope.of.bones, bone);
+    if (!m_was->animated || rope.place.empty() || at == 0 || at > looseOf(rope)) return std::nullopt;
+    return at;
+}
+
+void PuppetSwing::hold(std::size_t bone, std::span<const PuppetMatrix> places)
+{
+    const PuppetMatrix &local = places[bone], scene = sceneOf(bone, places);
+    if (!m_was || !finite(scene) || !finite(local)) return;
+    const PuppetMatrix& rest = m_was->local[bone];
+    const Vec by = placeOf(local) - placeOf(rest), turn = turnsBetween(rest, local);
+    const auto to = [this](double& is, double wanted) {
+        m_resting = m_resting && std::abs(is - wanted) <= kSamePlace;
+        is = wanted;
+    };
+    change(bone, Overloaded{
+        [&](Free& free) {
+            const BoneSwing& how = *m_bones[bone].swing;
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                if (how.move && how.move->axes[axis]) to(free.move.by[axis], by[axis]);
+                if (how.turn && how.turn->axes[axis]) to(free.turn.by[axis], turn[axis]);
+            }
+            free.turned = Turned(free.turn.by);
+        },
+        [&](Rope& rope) {
+            const auto at = looseAt(rope, bone);
+            for (std::size_t axis = 0; at && axis < 3; ++axis) to(rope.place[*at][axis], scene[12 + axis]);
+        }});
+}
+
+void PuppetSwing::push(std::size_t bone, const Vec& way, const Vec& turn, std::span<const PuppetMatrix> places)
+{
+    const auto back = affineInverse(sceneOf(m_bones[bone].parent, places));
+    const Vec own = back ? applied(*back, way, 0) : Vec{};
+    if (!finite(way) || !finite(turn) || !finite(own)) return;
+    const auto faster = [this](double& speed, double by) {
+        m_resting = m_resting && by == 0;
+        speed += by;
+    };
+    change(bone, Overloaded{
+        [&](Free& free) {
+            const BoneSwing& how = *m_bones[bone].swing;
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                if (how.move && how.move->axes[axis]) faster(free.move.speed[axis], own[axis]);
+                if (how.turn && how.turn->axes[axis]) faster(free.turn.speed[axis], turn[axis]);
+            }
+        },
+        [&](Rope& rope) {
+            const auto at = looseAt(rope, bone);
+            for (std::size_t axis = 0; at && axis < 3; ++axis) faster(rope.speed[*at][axis], way[axis]);
+        }});
+}
+
+void PuppetSwing::reset(std::span<const std::size_t> bones, const Drive& drive)
+{
+    if (!m_was || bones.empty()) return;
+    const auto isReset = [&](const Placed& each) {
+        return each.moved.kind != Moved::Kind::Held && std::ranges::any_of(bones, [&](std::size_t bone) { return m_moved[bone] == each.moved; });
+    };
+    const bool whole = std::ranges::all_of(m_order, [&](const Placed& each) { return each.moved.kind == Moved::Kind::Held || isReset(each); });
+    if (whole) {
+        m_resting = m_resting && near(m_layer, drive.layer);
+        m_stepped.reset();
+        // advance() did not, where it was at that moment already.
+        take(drive);
+        m_layer = m_driven = drive.layer;
+    }
+    const auto to = [this](Vec& is, const Vec& wanted) {
+        m_resting = m_resting && length(is - wanted) <= kSamePlace;
+        is = wanted;
+    };
+    const std::vector<PuppetMatrix> before = m_scene;
+    const auto local = [this](std::size_t bone) -> const PuppetMatrix& { return m_was->local[bone]; };
+    // Those elsewhere in the scene by now, parents first: so that each is laid where what it hangs from has come to lie.
+    std::vector<bool> changed(m_bones.size());
+    for (const Placed& each : m_order) {
+        const std::size_t bone = each.bone;
+        const auto parent = m_bones[bone].parent;
+        const bool rests = isReset(each);
+        if (!whole && !rests && !(parent && changed[*parent])) continue;
+        const PuppetMatrix& above = parent ? m_scene[*parent] : m_layer;
+        changed[bone] = true;
+        switch (each.moved.kind) {
+        case Moved::Kind::Held:
+            // One a script holds in the scene has another place on what it hangs from, now that this lies elsewhere.
+            m_was->local[bone] = drive.local[bone];
+            m_scene[bone] = product(above, local(bone));
+            break;
+        case Moved::Kind::Free:
+            change(bone, Overloaded{
+                [&](Free& free) {
+                    for (Off* off : {&free.turn, &free.move}) {
+                        if (rests) to(off->by, {}), to(off->speed, {});
+                    }
+                    if (rests) free.turned = {};
+                    free.was = aimOf(free, above, affineInverse(above), local(bone));
+                },
+                [](Rope&) {}});
+            m_scene[bone] = product(above, swungFrom(m_free[each.moved.index], local(bone)));
+            break;
+        case Moved::Kind::Rope: {
+            const Rope& now = m_ropes[each.moved.index];
+            aim(now, above, local);
+            const std::vector<std::size_t>& parts = now.of.bones;
+            const auto back = parent ? affineInverse(before[*parent]) : std::nullopt;
+            const PuppetMatrix along = back ? product(above, *back) : PuppetMatrix{};
+            const Vec off = now.of.hung ? placeOf(above) - placeOf(m_aims[parts.front()]) : Vec{};
+            change(bone, Overloaded{
+                [](Free&) {},
+                [&](Rope& rope) {
+                    // One without places has none that its numbers would bear.
+                    for (std::size_t i = 0; i < rope.place.size(); ++i) {
+                        const bool held = i + 1 == rope.place.size() && !settingsOf(rope).freeEnd;
+                        if (rests || !back) {
+                            to(rope.place[i], placeOf(m_aims[parts[i]]) + (held ? Vec{} : off));
+                            to(rope.speed[i], {});
+                        } else {
+                            to(rope.place[i], applied(along, rope.place[i], 1));
+                            rope.speed[i] = applied(along, rope.speed[i], 0);
+                        }
+                    }
+                }});
+            hang(now, m_was->animated);
+            for (std::size_t i = now.own(); i < parts.size(); ++i) changed[parts[i]] = true;
+            break;
+        }
         }
     }
+    show(drive.local);
 }
 
 void PuppetSwing::begin(const Drive& drive)
@@ -579,8 +753,8 @@ void PuppetSwing::stepFree(Free& free, const Step& step, const PuppetMatrix& abo
     const double half = step.seconds / 2;
     // Everything is reckoned in its parent's space; a parent that lies flat has none to bring the scene into.
     const std::optional<PuppetMatrix> back = affineInverse(above);
-    Free::Aim now{above, placeOf(local), {}, applied(local, free.tip, 0), back && how.pull ? applied(*back, how.pull->direction, 0) : Vec{}};
-    if (step.settles) now.at = now.rest + free.move.by, free.was = now;
+    Free::Aim now = aimOf(free, above, back, local);
+    if (step.settles) free.was = now;
     const Free::Aim& was = free.was;
     const bool held = back && !step.settles;
     // Where something that was at `place` in its parent's space is in that now, had it stayed in the scene.
@@ -681,6 +855,13 @@ void PuppetSwing::stepFree(Free& free, const Step& step, const PuppetMatrix& abo
     m_scene[free.bone] = product(above, swungFrom(free, local));
 }
 
+PuppetSwing::Free::Aim PuppetSwing::aimOf(const Free& free, const PuppetMatrix& above, const std::optional<PuppetMatrix>& back, const PuppetMatrix& local) const
+{
+    const BoneSwing& how = *m_bones[free.bone].swing;
+    const Vec rest = placeOf(local);
+    return {above, rest, rest + free.move.by, applied(local, free.tip, 0), back && how.pull ? applied(*back, how.pull->direction, 0) : Vec{}};
+}
+
 PuppetMatrix PuppetSwing::swungFrom(const Free& free, const PuppetMatrix& local)
 {
     PuppetMatrix out = free.turned.axesOf(local);
@@ -688,17 +869,44 @@ PuppetMatrix PuppetSwing::swungFrom(const Free& free, const PuppetMatrix& local)
     return out;
 }
 
+template <class Local> void PuppetSwing::aim(const Rope& rope, const PuppetMatrix& above, Local&& local)
+{
+    const std::vector<std::size_t>& bones = rope.of.bones;
+    // The rope it hangs from has left there where the animation has the first.
+    if (!rope.of.hung) m_aims[bones.front()] = product(above, local(bones.front()));
+    for (std::size_t i = 1; i < bones.size(); ++i) m_aims[bones[i]] = product(m_aims[bones[i - 1]], local(bones[i]));
+}
+
+void PuppetSwing::hang(const Rope& rope, bool animated)
+{
+    const std::vector<std::size_t>& bones = rope.of.bones;
+    const std::size_t last = bones.size() - 1;
+    if (!animated || rope.place.empty()) {
+        for (std::size_t i = rope.own(); i <= last; ++i) m_scene[bones[i]] = m_aims[bones[i]];
+        return;
+    }
+    double turn = 0;
+    for (std::size_t i = 0; i <= last; ++i) {
+        const PuppetMatrix& aim = m_aims[bones[i]];
+        if (i < last) turn = turnBetween(2, placeOf(m_aims[bones[i + 1]]) - placeOf(aim), rope.place[i + 1] - rope.place[i]);
+        else if (!settingsOf(rope).freeEnd) turn = 0;
+        if (i < rope.own()) continue;
+        PuppetMatrix& out = m_scene[bones[i]] = Turned({0, 0, turn}).axesOf(aim);
+        // What the wind blows towards the eye only shortens it.
+        out[12] = rope.place[i][0];
+        out[13] = rope.place[i][1];
+    }
+}
+
 void PuppetSwing::stepRope(Rope& rope, const Step& step, const PuppetMatrix& above)
 {
     const BoneSwing::Rope& how = settingsOf(rope);
     const std::vector<std::size_t>& bones = rope.of.bones;
-    const std::size_t last = bones.size() - 1, own = rope.own(), loose = looseOf(rope);
-    // The rope it hangs from has left there where the animation has the first.
-    if (!rope.of.hung) m_aims[bones.front()] = product(above, step.local(bones.front()));
+    const std::size_t last = bones.size() - 1, loose = looseOf(rope);
+    aim(rope, above, [&step](std::size_t bone) { return step.local(bone); });
     rope.length.resize(last);
     double all = 0;
     for (std::size_t i = 1; i <= last; ++i) {
-        m_aims[bones[i]] = product(m_aims[bones[i - 1]], step.local(bones[i]));
         rope.length[i - 1] = length(placeOf(m_aims[bones[i]]) - placeOf(m_aims[bones[i - 1]]));
         all += rope.length[i - 1];
     }
@@ -708,7 +916,7 @@ void PuppetSwing::stepRope(Rope& rope, const Step& step, const PuppetMatrix& abo
         for (std::size_t i = 0; i <= last; ++i) rope.place[i] = placeOf(m_aims[bones[i]]);
     }
     if (!step.to.animated) {
-        for (std::size_t i = own; i <= last; ++i) m_scene[bones[i]] = m_aims[bones[i]];
+        hang(rope, false);
         return;
     }
     const Pulls pulls = pullsOn(rope, step.to.air);
@@ -744,17 +952,7 @@ void PuppetSwing::stepRope(Rope& rope, const Step& step, const PuppetMatrix& abo
             rope.speed[i] = now;
         }
     }
-    double turn = 0;
-    for (std::size_t i = 0; i <= last; ++i) {
-        const PuppetMatrix& aim = m_aims[bones[i]];
-        if (i < last) turn = turnBetween(2, placeOf(m_aims[bones[i + 1]]) - placeOf(aim), rope.place[i + 1] - rope.place[i]);
-        else if (!how.freeEnd) turn = 0;
-        if (i < own) continue;
-        PuppetMatrix& out = m_scene[bones[i]] = Turned({0, 0, turn}).axesOf(aim);
-        // What the wind blows towards the eye only shortens it.
-        out[12] = rope.place[i][0];
-        out[13] = rope.place[i][1];
-    }
+    hang(rope, true);
 }
 
 // All parts at once: each pulls only on the next, so the pulls that give every part its length are three diagonals to solve for. `times`: along the
@@ -793,9 +991,24 @@ void PuppetSwing::straighten(Rope& rope, double give, bool endHeld, int times)
 void PuppetSwing::place(std::span<const PuppetMatrix> local)
 {
     for (std::size_t bone = 0; bone < local.size(); ++bone) {
-        if (!m_was->animated || !m_inRope[bone]) m_swung[bone] = local[bone];
+        if (!m_was->animated || m_moved[bone].kind != Moved::Kind::Rope) m_swung[bone] = local[bone];
     }
     for (const Free& free : m_free) m_swung[free.bone] = swungFrom(free, local[free.bone]);
+}
+
+void PuppetSwing::show(std::span<const PuppetMatrix> local)
+{
+    place(local);
+    if (!m_was->animated) return;
+    for (const Rope& rope : m_ropes) {
+        for (std::size_t i = rope.own(); i < rope.of.bones.size(); ++i) {
+            const std::size_t bone = rope.of.bones[i];
+            const auto above = m_bones[bone].parent;
+            const auto back = rope.place.empty() ? std::nullopt : affineInverse(above ? m_scene[*above] : m_layer);
+            if (back) m_swung[bone] = product(*back, m_scene[bone]);
+            if (!back || !finite(m_swung[bone])) m_swung[bone] = local[bone];
+        }
+    }
 }
 
 bool PuppetSwing::still(const Drive& drive) const

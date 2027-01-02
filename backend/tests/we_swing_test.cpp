@@ -3,7 +3,7 @@
 // The bones of a puppet that swing (backend/daemon/we_compat/puppet_swing.*), hair, clothes and ropes, driven as the renderer drives them and
 // graded by where they are. No device.
 //
-// Every CONTROL here: control_batch.sh 2026-12-30 (T89a), entry we_swing with --phase the function's name, each seen red and restored green.
+// Every CONTROL here, but where it says otherwise: control_batch.sh 2026-12-30 (T89a), entry we_swing with --phase the function's name, each seen red and restored green.
 
 #include "daemon/we_compat/puppet_swing.h"
 #include "tests/test_phase.h"
@@ -77,10 +77,11 @@ struct Figure {
     {
         for (const PuppetBone& bone : bones.all) local.push_back(bone.posed);
     }
+    PuppetSwing::Drive drive() const { return {.seconds = seconds, .layer = layer, .local = local, .animated = true, .air = air}; }
     void at(double when)
     {
         seconds = when;
-        swing.advance({.seconds = when, .layer = layer, .local = local, .animated = true, .air = air});
+        swing.advance(drive());
     }
     // By frames of `frame` until `until`; `each` after every one.
     template <class Each> void run(double until, Each&& each, double frame = kFrame)
@@ -134,7 +135,7 @@ void hair()
     // About a swing a second, the next 0.6 as far.
     const std::string turns = R"({"se": true, "r": true, "rs": 40, "rf": 2, "ri": 100})";
     // CONTROL: backend/daemon/we_compat/puppet_swing.cpp stepFree() not turning a bone back by its inertia (h_inertia) -> "FAIL: hair of a figure that turns stays behind", "... swings past its place", and both for hair whose parent bone is turned; no spring read by
-    //       readBoneSettings() (h_home) -> "FAIL: hair of a figure that turns comes to rest in its place", and the same of the parent bone.
+    //       readBoneSettings() (h_home) -> "FAIL: hair of a figure that turns comes to rest in its place", and the same of the parent bone. Both again 2027-01-01, T93c.
     for (const bool animation : {false, true}) {
         const std::string who = animation ? "hair whose parent bone is turned" : "hair of a figure that turns";
         Figure f(single(turns));
@@ -149,7 +150,7 @@ void hair()
         const bool rests = f.rests();
         verdict(rests && std::abs(f.angle(1) - kTurn) < 0.01, who + " comes to rest in its place", std::format("{} at {:.4f}", rests ? "rests" : "moves", f.angle(1)));
     }
-    // CONTROL: backend/daemon/we_compat/puppet_swing.cpp stepFree() not moving a bone back by its inertia (h_moved) -> "FAIL: clothes stay behind a figure that moves aside, swing past it and come back".
+    // CONTROL: backend/daemon/we_compat/puppet_swing.cpp stepFree() not moving a bone back by its inertia (h_moved) -> "FAIL: clothes stay behind a figure that moves aside, swing past it and come back". Again 2027-01-01 (T93c).
     {
         Figure f(single(R"({"se": true, "t": true, "ts": 40, "tf": 2, "ti": 100, "tm": 200})"));
         f.at(0);
@@ -162,7 +163,7 @@ void hair()
         verdict(behind < 25 && furthest > 60 && rests && apart(f.point(1), {50, 0}) < 1, "clothes stay behind a figure that moves aside, swing past it and come back",
                 std::format("of 50: {:.1f} at first, {:.1f} at most, {} at {:.1f}", behind, furthest, rests ? "rests" : "moves", f.point(1)[0]));
     }
-    // CONTROL: backend/daemon/we_compat/puppet_swing.cpp stepFree()'s fall() doing nothing (h_weight) -> "FAIL: hair without a spring hangs straight down, also from a turned figure".
+    // CONTROL: backend/daemon/we_compat/puppet_swing.cpp stepFree()'s fall() doing nothing (h_weight) -> "FAIL: hair without a spring hangs straight down, also from a turned figure". Again 2027-01-01 (T93c).
     {
         Figure f(single(R"({"se": true, "r": true, "rf": 4, "ge": true, "m": 5})"));
         f.at(0);
@@ -173,7 +174,7 @@ void hair()
                 std::format("{:.4f} at first, {:.4f} once turned", first, f.angle(1)));
     }
     // CONTROL: backend/daemon/we_compat/puppet_swing.cpp stepFree()'s fall() pulling as if the tip were where it is animated (h_lean) -> "FAIL: hair hangs where its spring holds its weight" and
-    //       "FAIL: hair with a spring hangs between down and its place, the stiffer the higher".
+    //       "FAIL: hair with a spring hangs between down and its place, the stiffer the higher". Again 2027-01-01 (T93c).
     {
         std::array<double, 2> hangs{}, weight{};
         for (std::size_t i = 0; i < 2; ++i) {
@@ -188,7 +189,7 @@ void hair()
         verdict(hangs[0] > -pi / 2 + 0.05 && hangs[0] < hangs[1] - 0.05 && hangs[1] < -0.05, "hair with a spring hangs between down and its place, the stiffer the higher", seen);
         verdict(std::abs(weight[0] / weight[1] - 1) < 0.02, "hair hangs where its spring holds its weight", seen);
     }
-    // CONTROL: backend/daemon/we_compat/puppet_swing.cpp stepFree() not keeping a turn within its limits (h_limits) -> "FAIL: hair that may turn by 0.3 hangs at that".
+    // CONTROL: backend/daemon/we_compat/puppet_swing.cpp stepFree() not keeping a turn within its limits (h_limits) -> "FAIL: hair that may turn by 0.3 hangs at that". Again 2027-01-01 (T93c).
     {
         Figure f(single(R"({"se": true, "r": true, "rf": 4, "ge": true, "m": 5, "la": true, "lamin": "0 0 -0.3", "lamax": "0 0 0.3"})"));
         f.at(0);
@@ -205,7 +206,7 @@ void hair()
 //       frame. Half the pull makes a swing 1.41 times as long, against a bound of 4 in a hundred; half the friction the next one 1.9 times as far, against a tenth. The steps
 //       calm a rope a little of themselves, by w^2 / 2 of a step a second, so it may go a fifth less far. The heavy rope takes a step in several smaller ones.
 // CONTROL: backend/daemon/we_compat/puppet_swing.cpp stepRope() going by the mean of the speeds before and after a step, which halves pull and friction as read back (r_half) ->
-//       "FAIL: a rope swings as fast as its gravity makes it", "FAIL: a rope calms as fast as its friction makes it", and both of the heavy rope.
+//       "FAIL: a rope swings as fast as its gravity makes it", "FAIL: a rope calms as fast as its friction makes it", and both of the heavy rope. Again 2027-01-01 (T93c).
 void ropeSwing()
 {
     struct Case {
@@ -330,7 +331,7 @@ void strands()
     const bool rests = f.rests();
     // CONTROL: backend/daemon/we_compat/puppet_swing.cpp PuppetSwing() leaving out a rope hung from another (s_dropped) -> "FAIL: the second strand swings when the figure moves" and "... hangs down from where the figure is"; stepRope() taking a hung rope to
     //       hang where its first bone is animated (s_apart) -> "FAIL: the second strand stays joined"; leaving out the one that is not hung (s_first) -> "FAIL: the first strand swings when the figure moves" and "... hangs
-    //       down ..."; straighten() doing nothing (s_loose) -> "FAIL: the first strand stays joined".
+    //       down ..."; straighten() doing nothing (s_loose) -> "FAIL: the first strand stays joined". Again 2027-01-01 (T93c), all but s_loose.
     for (std::size_t s = 0; s < 2; ++s) {
         const std::string name = s == 0 ? "the first strand" : "the second strand";
         verdict(turned[s][1] - turned[s][0] > 0.1, name + " swings when the figure moves", std::format("turns by {:.3f} to {:.3f}", turned[s][0], turned[s][1]));
@@ -364,7 +365,7 @@ const PuppetMatrix kElsewhere = product(translationMatrix(200, 100, 0), rotation
 // WHY-THIS-SHAPE: a rope without friction and a figure with hair alone are what wind passes by; the rope with friction beside them shows that this wind does move what it can,
 //       and that a new wind wakes a rope as a move does.
 // CONTROL: backend/daemon/we_compat/puppet_swing.cpp advance(): `blows` true whenever there is wind (n_blows) -> "FAIL: hair in the wind come to rest" and "FAIL: a rope without friction in the wind come to rest"; still() always true (n_still) -> "FAIL: ... move again when the figure does" and "FAIL: a rope at rest moves again when a wind comes up";
-//       rest() leaving them awake (n_never) -> "FAIL: hair and a rope in still air come to rest".
+//       rest() leaving them awake (n_never) -> "FAIL: hair and a rope in still air come to rest". n_blows again 2027-01-01, T93c.
 void atRest()
 {
     Bones hairAlone;
@@ -398,7 +399,7 @@ void atRest()
 // WHY-THIS-SHAPE: no clock: what is run again shows in the places, which are compared to a twin without those minutes. It must also be seen to swing, as two figures
 //       standing still would be alike too.
 // CONTROL: backend/daemon/we_compat/puppet_swing.cpp rest() keeping m_stepped (u_replay) -> "FAIL: a figure at rest for minutes and hidden shortly goes on as one that just came to rest"; backend/daemon/we_compat/puppet_swing.h unseen() doing nothing (u_unseen) -> 
-//       "FAIL: a figure hidden for long and moved shows hanging at rest".
+//       "FAIL: a figure hidden for long and moved shows hanging at rest". Both again 2027-01-01, T93c.
 // COVERAGE-ASSERT: the frames compared are counted.
 void hidden()
 {
@@ -451,7 +452,7 @@ void hidden()
 // WHY-THIS-SHAPE: two checks, as each fails alone: a figure still said to rest gets no frame once the scene goes on, and one that takes the change as how it always was
 //       gets them and stands.
 // CONTROL: backend/daemon/we_compat/puppet_swing.cpp advance(), the `elapsed <= 0` branch: not waking (p_wake) -> "FAIL: a change while paused asks for a frame once the scene goes on"; hanging them at rest there at once (p_taken) -> "FAIL: a change
-//       while paused swings hair and ropes once the scene goes on"; waking whatever is given (p_always) -> "FAIL: a paused figure that nothing changes stays at rest".
+//       while paused swings hair and ropes once the scene goes on"; waking whatever is given (p_always) -> "FAIL: a paused figure that nothing changes stays at rest". All three again 2027-01-01, T93c.
 void paused()
 {
     const Both both;
@@ -478,11 +479,41 @@ void paused()
     verdict(hairs > 10 && ropes > 10, "a change while paused swings hair and ropes once the scene goes on", std::format("hair {:.1f} and rope {:.1f} from where they come to rest", hairs, ropes));
 }
 
+// GOAL (P4.768): a figure whose layer jumps at a moment that was drawn already, as between two screens, and that is reset then, rests where it came to from there on, as in the first frame after.
+// WHY-THIS-SHAPE: only here is the moment the same: a frame of the renderer's that comes with a new time takes the jump in by itself. Without the reset the same jump is seen to throw hair and rope, in the frames after it.
+// CONTROL: control_batch.sh 2027-01-01 (T93a), --phase resetAgain, backend/daemon/we_compat/puppet_swing.cpp: reset() not taking the drive (r_again) -> "FAIL: a figure that jumps at a moment drawn already, and is reset, rests ..."; advance() hanging them at rest there at once (r_taken) -> "... is thrown without a reset".
+void resetAgain()
+{
+    const Both both;
+    for (const bool resets : {false, true}) {
+        Figure f(both.bones);
+        f.air = kStill;
+        f.at(0);
+        if (!f.rests()) return check(false, "a figure to be reset comes to rest first");
+        f.layer = translationMatrix(300, 100, 0);
+        f.at(f.seconds);
+        // The rope's animation has it hanging straight down, as it does at rest.
+        const std::array<std::size_t, 2> ends{both.hair, both.rope};
+        std::vector<std::size_t> all;
+        for (std::size_t bone = 0; bone < both.bones.all.size(); ++bone) all.push_back(bone);
+        if (resets) f.swing.reset(all, f.drive());
+        std::array<double, 2> off{};
+        int seen = 0;
+        f.run(f.seconds + 1, [&] {
+            ++seen;
+            for (std::size_t i = 0; i < 2; ++i) off[i] = std::max(off[i], apart(f.point(ends[i]), f.point(ends[i], true)));
+        });
+        const std::string found = std::format("hair {:.2f} and rope {:.2f} from their places in {} frames", off[0], off[1], seen);
+        if (resets) verdict(off[0] < 1 && off[1] < 2 && seen >= 59, "a figure that jumps at a moment drawn already, and is reset, rests from there on", found);
+        else verdict(off[0] > 10 && off[1] > 10, "a figure that jumps at a moment drawn already is thrown without a reset", found);
+    }
+}
+
 // GOAL (P4.749): hair and ropes are at the same places at the same moments at 15, 60 and 165 pictures a second.
 // WHY-THIS-SHAPE: the figure goes evenly between turning points that are frames at all three rates, so each is given the same movement; a sine would differ by how it is sampled.
 //       At 165 most frames end between two steps. The bound is a hundredth of a strand, which nobody sees.
 // CONTROL: backend/daemon/we_compat/puppet_swing.cpp advance(): the part of a step up to a frame not taken back before the next (f_left) -> "FAIL: hair moves at 165 pictures a second as at 60" and "FAIL: a rope moves at 165 ..."; a whole frame gone in one step (f_whole) ->
-//       "FAIL: hair moves at 15 ..." and "FAIL: a rope moves at 15 ...".
+//       "FAIL: hair moves at 15 ..." and "FAIL: a rope moves at 15 ...". Both again 2027-01-01, T93c.
 // COVERAGE-ASSERT: the moments compared are counted.
 void frameRates()
 {
@@ -518,7 +549,7 @@ void frameRates()
 // GOAL (P4.750): whatever numbers a file and its scene hold, every bone's place is finite; where they are past use, the figure stands exactly as animated.
 // WHY-THIS-SHAPE: a fixed seed, so a failure comes again; numbers of every size to either side of what a file's floats and a scene's scales hold. Zeros and the ordinary are among them, as a figure of
 //       wild numbers alone falls at the first step.
-// CONTROL: backend/daemon/we_compat/puppet_swing.cpp: sound() always true and a rope's place given without asking whether it is finite (x_sound) -> "FAIL: every bone of a figure of any numbers has a finite place" and 
+// CONTROL: backend/daemon/we_compat/puppet_swing.cpp: sound() always true and show() giving a rope's place without asking whether it is finite (x_sound, again 2027-01-01, T93c) -> "FAIL: every bone of a figure of any numbers has a finite place" and 
 //       "FAIL: a rope whose numbers are past use stands exactly as animated".
 // COVERAGE-ASSERT: the figures that swing and those with ropes are counted.
 // Not graded: that the search for where they hang is not made again each frame, which no place shows.
@@ -592,7 +623,7 @@ int main()
     wallpaperx::testing::g_testName = "we_swing_test";
     using Phase = std::pair<const char*, void (*)()>;
     for (const auto& [name, run] : {Phase{"hair", hair}, Phase{"ropeSwing", ropeSwing}, Phase{"wind", wind}, Phase{"strands", strands}, Phase{"atRest", atRest},
-                                    Phase{"hidden", hidden}, Phase{"paused", paused}, Phase{"frameRates", frameRates}, Phase{"hostile", hostile}}) {
+                                    Phase{"hidden", hidden}, Phase{"paused", paused}, Phase{"resetAgain", resetAgain}, Phase{"frameRates", frameRates}, Phase{"hostile", hostile}}) {
         if (phaseSelected(name)) guardedPhase(name, run);
     }
     const bool failed = wallpaperx::testing::reportCheckFailures();

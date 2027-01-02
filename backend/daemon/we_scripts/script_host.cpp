@@ -188,6 +188,8 @@ public:
         addFunction("playhead", playheadAt, 10);
         addFunction("particles", particles, 4);
         addFunction("sounds", sounds, 3);
+        addFunction("bone", bone, 4);
+        addFunction("push", push, 4);
         addFunction("note", note, 3);
         addFunction("watched", watched, 2);
         addFunction("isA", isA, 2);
@@ -224,10 +226,12 @@ public:
         m_runs.clear();
         m_systems.clear();
         m_sounds.clear();
+        m_bones.clear();
+        m_pushes.clear();
         m_notes.clear();
         m_members.clear();
         m_stored.clear();
-        m_changeCount = m_runCount = m_systemCount = m_soundCount = m_noteCount = m_memberCount = m_storedCount = 0;
+        m_changeCount = m_runCount = m_systemCount = m_soundCount = m_boneCount = m_pushCount = m_noteCount = m_memberCount = m_storedCount = 0;
         m_costs.clear();
         m_read.reset();
         const auto began = processorTime();
@@ -276,6 +280,10 @@ public:
         m_answer.raw(m_systems.bytes());
         m_answer.number(m_soundCount);
         m_answer.raw(m_sounds.bytes());
+        m_answer.number(m_boneCount);
+        m_answer.raw(m_bones.bytes());
+        m_answer.number(m_pushCount);
+        m_answer.raw(m_pushes.bytes());
         m_answer.number(m_noteCount);
         m_answer.raw(m_notes.bytes());
         m_answer.number(m_memberCount);
@@ -488,7 +496,7 @@ private:
         return JS_TRUE;
     }
 
-    bool overfull() const { return m_changes.size() + m_runs.size() + m_systems.size() + m_sounds.size() + m_notes.size() + kAnswerRest > kMaxScriptAnswerBytes; }
+    bool overfull() const { return m_changes.size() + m_runs.size() + m_systems.size() + m_sounds.size() + m_bones.size() + m_pushes.size() + m_notes.size() + kAnswerRest > kMaxScriptAnswerBytes; }
 
     // As change(), of what plays: its place, and its Playback.
     static JSValue run(JSContext* context, JSValueConst, int, JSValueConst* arguments)
@@ -559,6 +567,41 @@ private:
         }
         ++self.m_soundCount;
         return JS_TRUE;
+    }
+
+    // As run(): one bone, by its layer's place and its own, a flag, and the numbers of an array.
+    template <std::size_t Count> JSValue ofBone(Writer& into, std::uint32_t& count, JSValueConst* arguments)
+    {
+        std::int32_t layer = 0, index = 0;
+        std::array<double, Count> numbers{};
+        if (JS_ToInt32(m_context, &layer, arguments[0]) != 0 || JS_ToInt32(m_context, &index, arguments[1]) != 0) return JS_EXCEPTION;
+        for (std::size_t i = 0; i < Count; ++i) {
+            const JSValue number = JS_GetPropertyUint32(m_context, arguments[3], std::uint32_t(i));
+            const bool read = JS_ToFloat64(m_context, &numbers[i], number) == 0;
+            JS_FreeValue(m_context, number);
+            if (!read) return JS_EXCEPTION;
+        }
+        const std::size_t before = into.size();
+        into.number(std::uint32_t(layer));
+        into.number(std::uint32_t(index));
+        into.number(std::uint8_t(JS_ToBool(m_context, arguments[2]) == 1));
+        for (const double number : numbers) into.number(number);
+        if (overfull()) {
+            into.shrink(before);
+            return JS_FALSE;
+        }
+        ++count;
+        return JS_TRUE;
+    }
+    static JSValue bone(JSContext* context, JSValueConst, int, JSValueConst* arguments)
+    {
+        Engine& self = of(context);
+        return self.ofBone<12>(self.m_bones, self.m_boneCount, arguments);
+    }
+    static JSValue push(JSContext* context, JSValueConst, int, JSValueConst* arguments)
+    {
+        Engine& self = of(context);
+        return self.ofBone<6>(self.m_pushes, self.m_pushCount, arguments);
     }
 
     // The library holds them to what kMaxScriptStoredAnswerBytes keeps free.
@@ -1078,12 +1121,16 @@ private:
     Writer m_runs;
     Writer m_systems;
     Writer m_sounds;
+    Writer m_bones;
+    Writer m_pushes;
     Writer m_notes;
     Writer m_answer;
     std::uint32_t m_changeCount = 0;
     std::uint32_t m_runCount = 0;
     std::uint32_t m_systemCount = 0;
     std::uint32_t m_soundCount = 0;
+    std::uint32_t m_boneCount = 0;
+    std::uint32_t m_pushCount = 0;
     std::uint32_t m_noteCount = 0;
     // Where a member that is not there is looked for last: noting those read, or those written too.
     JSClassID m_watchedReads = 0;

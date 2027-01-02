@@ -73,7 +73,32 @@ public:
     // Brings them to that moment, and gives the places its swinging bones take instead: swung() of every bone.
     // At the first, or after more than kLongestGap without one, they hang as they come to rest there. Within that before the last given, as where
     // screens take turns with one, they stand as they were then; further before it they begin anew.
-    void advance(const Drive& drive);
+    // False where they only stand as they were.
+    bool advance(const Drive& drive);
+    // Whether it has had a moment to stand at: until then swung() holds no places.
+    bool begun() const { return m_was.has_value(); }
+    // What scripts can do to a bone.
+    struct Yields {
+        // By the first of them, those that are reset with it: itself alone, or its whole rope. Nothing for one that does not swing.
+        std::optional<std::size_t> resetWith;
+        // What a push can make faster: its place, and its turn about each axis; and whether only while the drive is `animated`.
+        bool moves = false;
+        std::array<bool, 3> turns{};
+        bool byAnimation = false;
+    };
+    Yields yields(std::size_t bone) const;
+    bool swings(std::size_t bone) const { return m_moved[bone].kind != Moved::Kind::Held; }
+    // What scripts do to them, after advance(): what moves nothing wakes nothing. `places`: every bone's in its parent's space as the frame shows
+    // them, those that scripts set among them.
+    // It is at its one of `places` instead, and goes on from there as fast as it was going: the spring of one that is held pulls on.
+    void hold(std::size_t bone, std::span<const PuppetMatrix> places);
+    // Faster by so much: along a way of the scene, in units a second, and about its parent's axes, in radians a second.
+    void push(std::size_t bone, const std::array<double, 3>& way, const std::array<double, 3>& turn, std::span<const PuppetMatrix> places);
+    // Those bones, each with its whole rope, at rest where the animation has them, from this frame on: right after its advance(), and before any push or
+    // hold, which then counts. What hangs from them goes along, swinging as it did. Where no other bone swings, the jump of a layer that they were still
+    // to come after is over too; else it goes on, as the others are still in it. Once more with another place of a bone that does not swing, it lays what
+    // hangs from that there.
+    void reset(std::span<const std::size_t> bones, const Drive& drive);
     // No frame shows them, so the changes from here on are not given to advance(): if they last, the bones hang as they come to rest there.
     void unseen() { m_resting = false; }
     // In its parent's space, as advance() left it.
@@ -157,6 +182,7 @@ private:
         enum class Kind { Held, Free, Rope };
         Kind kind = Kind::Held;
         std::size_t index = 0;
+        bool operator==(const Moved&) const = default;
     };
     // The drive as it last was, by which the next steps go.
     struct Was {
@@ -168,6 +194,8 @@ private:
     };
     struct Step;
 
+    // All but its time.
+    void take(const Drive& drive);
     void begin(const Drive& drive);
     void settle(const Drive& drive);
     void rest();
@@ -175,6 +203,11 @@ private:
     // `above`: what it hangs from, in the scene.
     void stepFree(Free& free, const Step& step, const PuppetMatrix& above);
     void stepRope(Rope& rope, const Step& step, const PuppetMatrix& above);
+    // As it hangs from `above`, whose inverse is `back`, where its animation has it at `local`.
+    Free::Aim aimOf(const Free& free, const PuppetMatrix& above, const std::optional<PuppetMatrix>& back, const PuppetMatrix& local) const;
+    // Its bones' m_aims, local(bone) being where the animation has each in its parent's space; and their m_scene by those and its places.
+    template <class Local> void aim(const Rope& rope, const PuppetMatrix& above, Local&& local);
+    void hang(const Rope& rope, bool animated);
     const BoneSwing::Rope& settingsOf(const Rope& rope) const { return *m_bones[rope.of.bones.back()].swing->rope; }
     // Its loose parts are place[1] to place[looseOf()]: neither what it hangs from nor an end that is held.
     std::size_t looseOf(const Rope& rope) const { return rope.of.bones.size() - (settingsOf(rope).freeEnd ? 1 : 2); }
@@ -182,10 +215,18 @@ private:
     Pulls pullsOn(const Rope& rope, const Air& air) const;
     // Moves the rope's places so that each part has its length, or as near to it as it stretches.
     void straighten(Rope& rope, double give, bool endHeld, int times);
+    // Into m_swung: place() all but the bones of ropes that run, show() those too, by m_scene.
     void place(std::span<const PuppetMatrix> local);
+    void show(std::span<const PuppetMatrix> local);
     static PuppetMatrix swungFrom(const Free& free, const PuppetMatrix& local);
     bool still(const Drive& drive) const;
     bool sound() const;
+    // Where the bones' scene has it, or what the roots hang from for none.
+    PuppetMatrix sceneOf(std::optional<std::size_t> bone, std::span<const PuppetMatrix> places) const;
+    // Which place of the rope the bone is, where that is one a script can move: none of a rope that is not run.
+    std::optional<std::size_t> looseAt(const Rope& rope, std::size_t bone) const;
+    // Calls of(its Free or Rope) as it is now, and as the next frame goes on from.
+    template <class Change> void change(std::size_t bone, Change&& of);
 
     std::vector<PuppetBone> m_bones;
     std::vector<Free> m_free;
@@ -196,6 +237,8 @@ private:
         Moved moved;
     };
     std::vector<Placed> m_order;
+    // By bone.
+    std::vector<Moved> m_moved;
     std::optional<Was> m_was;
     // Where the bones take the layer to be, which comes after it a little; and where the drive had it then.
     PuppetMatrix m_layer{};
@@ -211,8 +254,6 @@ private:
     };
     std::optional<Stepped> m_stepped;
     std::vector<PuppetMatrix> m_swung;
-    // By bone.
-    std::vector<bool> m_inRope;
     // Each bone's place in the scene during a step, of those in m_order.
     std::vector<PuppetMatrix> m_scene;
     // The same of a rope's bones as the animations have them, but for what the rope they are of hangs from.

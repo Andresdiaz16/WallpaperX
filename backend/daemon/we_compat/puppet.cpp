@@ -75,6 +75,17 @@ std::optional<PuppetMatrix> place(ByteCursor& read)
     return out;
 }
 
+bool anySet(std::optional<std::string_view> bytes)
+{
+    return bytes && std::ranges::any_of(*bytes, [](char c) { return c != 0; });
+}
+
+// INFERRED: zeros in every file seen, and the only room in them for blend rules and inverse kinematics.
+void tellOfReaching(UnmetList& unmet, std::string_view what)
+{
+    unmet.add(Unmet::Kind::Key, Unmet::Shows::Seen, what, {}, NotDrawnKind::Reaching);
+}
+
 // `version` is the section's: from 2 on, the bones may be followed by the pose they stand in (spec_models.md, "Skeleton
 // section").
 std::expected<std::vector<PuppetBone>, std::string> skeleton(std::string_view body, unsigned version, UnmetList& unmet)
@@ -85,9 +96,10 @@ std::expected<std::vector<PuppetBone>, std::string> skeleton(std::string_view bo
     std::vector<PuppetBone> out;
     // Each bone's place at rest in the mesh's space.
     std::vector<PuppetMatrix> world;
-    bool leftOut = false;
+    bool leftOut = false, reaches = false;
     for (std::uint32_t i = 0; i < *count; ++i) {
-        if (!read.text()) return Fail(std::format("bone {} has no name", i));
+        const auto name = read.text();
+        if (!name) return Fail(std::format("bone {} has no name", i));
         read.u32();
         const auto parent = read.i32();
         const auto bytes = read.u32();
@@ -99,20 +111,25 @@ std::expected<std::vector<PuppetBone>, std::string> skeleton(std::string_view bo
         if (!settings) return Fail(std::format("bone {}'s settings do not end", i));
         BoneSettings swings = readBoneSettings(*settings);
         leftOut = leftOut || swings.leftOut;
+        reaches = reaches || swings.reaches;
         const std::optional<std::size_t> above = *parent < 0 ? std::nullopt : std::optional(std::size_t(*parent));
         world.push_back(above ? product(world[*above], *bind) : *bind);
         const auto unbound = affineInverse(world.back());
         if (!unbound) return Fail(std::format("bone {}'s place at rest cannot be undone, which bending its mesh takes", i));
-        out.push_back({above, *bind, *bind, *unbound, std::move(swings.swing)});
+        out.push_back({above, *bind, *bind, *unbound, std::move(swings.swing), std::string(*name)});
     }
     if (leftOut || swingPlan(out).leftOut) unmet.add(Unmet::Kind::Key, Unmet::Shows::Seen, "bone physics", {}, NotDrawnKind::Swinging);
-    if (version >= 2 && read.take(2) && u8(read).value_or(0) != 0) {
+    if (reaches) tellOfReaching(unmet, "inverse kinematics");
+    if (version < 2) return out;
+    const bool before = anySet(read.take(2));
+    if (u8(read).value_or(0) != 0) {
         for (std::size_t i = 0; i < out.size(); ++i) {
             const auto posed = place(read);
             if (!posed) return Fail(std::format("bone {}'s pose is not a place: 16 numbers, the last row 0, 0, 0, 1", i));
             out[i].posed = *posed;
         }
     }
+    if (anySet(read.take(8)) || before) tellOfReaching(unmet, "unread bytes after its bones");
     return out;
 }
 
@@ -148,17 +165,29 @@ std::expected<std::vector<PuppetAnimation>, std::string> animations(std::string_
     const auto count = read.u32();
     if (!count || *count > kMaxPuppetAnimations) return Fail(std::format("it has more than {} animations", kMaxPuppetAnimations));
     std::vector<PuppetAnimation> out;
+    // Those read whole, and whether one has bytes that are not understood: where the next starts is then a guess.
+    std::size_t whole = 0;
+    bool unread = false;
     for (std::uint32_t a = 0; a < *count; ++a) {
         if (version != 1 && (version < 3 || version > 6)) return Fail(std::format("its animations are of version {}, which WallpaperX does not read", version));
-        const auto refuse = [a](std::string_view what) { return Fail(std::format("animation {} {}", a, what)); };
+        const auto refuse = [&](std::string_view what) -> std::expected<std::vector<PuppetAnimation>, std::string> {
+            if (!unread) return Fail(std::format("animation {} {}", a, what));
+            out.resize(whole);
+            return std::move(out);
+        };
+        const auto skip = [&](std::size_t bytes) {
+            if (!anySet(read.take(bytes))) return;
+            if (!unread) tellOfReaching(unmet, "unread bytes of an animation");
+            unread = true;
+        };
         PuppetAnimation& made = out.emplace_back();
         const auto id = read.u32();
-        read.u32();
+        skip(4);
         const auto name = read.text();
         const auto mode = read.text();
         const auto fps = wholeFps ? read.u32().transform([](std::uint32_t n) { return float(n); }) : read.f32();
         const auto frames = read.u32();
-        read.u32();
+        skip(4);
         const auto tracks = read.u32();
         if (!id || !fps || !frames || !tracks || !name || !mode) return refuse("does not read");
         if (*tracks != bones) return refuse(std::format("has {} tracks for {} bones", *tracks, bones));
@@ -187,9 +216,10 @@ std::expected<std::vector<PuppetAnimation>, std::string> animations(std::string_
                 }
             }
         }
+        whole = out.size();
         // What follows each animation (spec_models.md, "Animation section").
-        if (version >= 3) read.take(5);
-        if (version == 4 || version == 5) read.take(1);
+        if (version >= 3) skip(5);
+        if (version == 4 || version == 5) skip(1);
         if (version == 6 && u8(read).value_or(0) != 0) {
             morphs = true;
             const auto groups = read.u32();
@@ -200,9 +230,11 @@ std::expected<std::vector<PuppetAnimation>, std::string> animations(std::string_
                 if (!bytes || !read.take(*bytes)) return refuse("has morph tracks that do not read");
             }
         }
+        // INFERRED: the least and the most of where it takes the mesh, as the one file that has them reads.
+        if (version >= 5) read.take(24);
+        if (version == 6) skip(1);
         // The rest of it only leads to the next.
         if (a + 1 == *count) break;
-        if (version >= 5 && !read.take(version == 5 ? 24 : 25)) return refuse("does not end");
         const auto events = read.u32();
         if (!events) return refuse("does not end");
         // Each a time and its JSON, for scripts, which are not told of them.

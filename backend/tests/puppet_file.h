@@ -30,6 +30,8 @@ struct MdlBone {
     std::optional<std::array<float, 2>> posed;
     // JSON, how it swings.
     std::string settings = "";
+    // Mostly none has one.
+    std::string name = "";
 };
 // A square whose middle samples the picture at (u, v), and its edges that much to either side: of one colour where that is 0.
 struct MdlSquare {
@@ -50,11 +52,15 @@ struct MdlAnimation {
     std::vector<std::size_t> leaves = {};
     // What follows it: no events.
     std::string after = std::string(4, '\0');
+    // The two numbers that are zero in every file seen: after its id, and after how many frames it has.
+    std::array<std::uint32_t, 2> zeros = {0, 0};
 };
 // The versions of the file and its animations; `always`: with a section of animations though there are none.
 struct MdlForm {
     std::string mesh = "MDLV0013", animations = "MDLA0001";
     bool always = false;
+    // What is zero in every file seen on either side of the pose the bones stand in.
+    std::string beforePose = std::string(2, '\0'), afterPose = std::string(10, '\0');
 };
 struct MdlAttachment {
     std::string name;
@@ -103,7 +109,7 @@ inline std::string puppetFile(const std::vector<MdlBone>& bones, const std::vect
     std::string skeleton;
     u32(skeleton, std::uint32_t(bones.size()));
     for (const MdlBone& bone : bones) {
-        skeleton += '\0';
+        skeleton += bone.name + '\0';
         u32(skeleton, 1);
         u32(skeleton, std::uint32_t(bone.parent));
         u32(skeleton, 64);
@@ -111,11 +117,11 @@ inline std::string puppetFile(const std::vector<MdlBone>& bones, const std::vect
         skeleton += bone.settings + '\0';
     }
     const bool posed = std::ranges::any_of(bones, [](const MdlBone& b) { return b.posed.has_value(); });
-    skeleton += {'\0', '\0', char(posed ? 1 : 0)};
+    skeleton += form.beforePose + char(posed ? 1 : 0);
     if (posed) {
         for (const MdlBone& bone : bones) putMove(skeleton, bone.posed.value_or(bone.bind));
     }
-    skeleton += std::string(10, '\0');
+    skeleton += form.afterPose;
     section(out, "MDLS0002", skeleton);
 
     if (!attachments.empty()) {
@@ -133,11 +139,11 @@ inline std::string puppetFile(const std::vector<MdlBone>& bones, const std::vect
         u32(body, std::uint32_t(animations.size()));
         for (const MdlAnimation& a : animations) {
             u32(body, a.id);
-            u32(body, 0);
+            u32(body, a.zeros[0]);
             body += std::string("a\0loop\0", 7);
             if (form.mesh < "MDLV0013") u32(body, std::uint32_t(a.fps));
             else putFloat(body, a.fps);
-            for (const std::uint32_t n : {a.frames, 0u, std::uint32_t(bones.size())}) u32(body, n);
+            for (const std::uint32_t n : {a.frames, a.zeros[1], std::uint32_t(bones.size())}) u32(body, n);
             for (std::size_t bone = 0; bone < bones.size(); ++bone) {
                 u32(body, std::ranges::contains(a.leaves, bone) ? 1 : 0);
                 u32(body, (a.frames + 1) * 36);

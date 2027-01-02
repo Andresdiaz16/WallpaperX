@@ -642,10 +642,10 @@ export function update() { return bits(refused + found < modules.length ? 1000 :
 //       one giving the same value would be dropped by the script's own side. The clock's minute is two seconds here,
 //       its script run at every frame all the same. What a hidden scene ran is in the count its first picture after shows.
 // CONTROL: control_batch.sh 2026-12-16 (T55a), NVIDIA, each alone, restored green, --phase rest:
-//       backend/daemon/we_scripts/scene_scripts.cpp give() comparing to the last digit (q_exact) -> "FAIL: a scene whose
+//       backend/daemon/we_scripts/scene_scripts.cpp give() comparing to the last digit (q_exact, again 2027-01-01, T93c, Lavapipe) -> "FAIL: a scene whose
 //       scripts change nothing to be seen is not drawn again"; backend/daemon/scene_sessions.h outdated() for any scene with
-//       scripts (q_every) -> "FAIL: a clock that changes every two seconds ..."; backend/daemon/wallpaper_manager_scenes.cpp
-//       advanceScenesLocked() taking a hidden screen for one that plays (q_hidden, 2026-12-26, T82c, Lavapipe) -> "FAIL: a hidden scene runs no scripts".
+//       scripts (q_every, again 2027-01-01, T93c, Lavapipe) -> "FAIL: a clock that changes every two seconds ..."; backend/daemon/wallpaper_manager_scenes.cpp
+//       advanceScenesLocked() taking a hidden screen for one that plays (q_hidden, 2026-12-26, T82c, and 2027-01-01, T93c, Lavapipe) -> "FAIL: a hidden scene runs no scripts".
 void rest(const Scenes& w) {
     const auto d = desk();
     const std::string eases = "let n = 0; export function update(v) { v.x = 50 + 1e-9 * (++n % 2); return v; }";
@@ -961,8 +961,8 @@ Told toldOn(Desk& d, int monitor) {
 // WHY-THIS-SHAPE: the script writes all it was told, not the last of it, so a word too many, taken back soon after, is seen. The
 //       second scene starts with the song already known, which the first one shows; else it might hear of it as a change.
 // CONTROL: control_batch.sh 2026-12-16 (T60d), each alone, restored green, NVIDIA, --phase songs:
-//       backend/daemon/we_scripts/scene_scripts.cpp withMedia() telling of a picture that changed alone (w_tell, again 2026-12-26, T82c, Lavapipe) -> "FAIL: a script
-//       hears that the song that begins has no picture"; the same for a scene's start alone (w_start) -> "FAIL: a script hears at
+//       backend/daemon/we_scripts/scene_scripts.cpp withMedia() telling of a picture that changed alone (w_tell, again 2026-12-26, T82c, and 2027-01-01, T93c, Lavapipe) -> "FAIL: a script
+//       hears that the song that begins has no picture"; the same for a scene's start alone (w_start, again 2027-01-01, T93c, Lavapipe) -> "FAIL: a script hears at
 //       its start ..."; backend/daemon/we_render/scene_renderer.cpp layerPass() keeping util/white (w_box) -> "FAIL: a white
 //       stand-in is not drawn ..."; dropping any stand-in (w_own) -> "FAIL: a stand-in of the author's is drawn ...";
 //       backend/daemon/media_watch.cpp tell() not waiting for the picture (w_slow) -> "FAIL: a song whose picture takes long ...".
@@ -1606,7 +1606,7 @@ void pointerRests(const Scenes& w) {
 // WHY-THIS-SHAPE: the pointer at a quarter of the screen (canvas x 25) shifts the button, written over 0 to 20, to 12.5 to 32.5:
 //       under the pointer only as drawn. Each event lights its own colour, so a lost down, up or click each shows.
 // CONTROL: control_batch.sh 2026-12-19 (T63a), NVIDIA, restored green, --phase pointerClicks: backend/daemon/we_scripts/script_library.js
-//       placeOn() without the parallax shift (c3_shift, again 2026-12-27, T84, Lavapipe) -> "FAIL: a press over a layer where the parallax draws it reaches its
+//       drawnAt() without the parallax shift (c3_shift, again 2026-12-27, T84, and 2027-01-01, T93c, Lavapipe) -> "FAIL: a press over a layer where the parallax draws it reaches its
 //       script (0 0 0)" and "FAIL: the release and the click over it reach its script too (0 0 0)".
 void pointerClicks(const Scenes& w) {
     const std::string button = layer(1, R"("10 25 0")", "20 50", R"(, "color": )" + scripted(R"(
@@ -1630,6 +1630,153 @@ export function update() { return new Vec3(down, up, click); }
     check(shown(kRed), "a press over a layer where the parallax draws it reaches its script (" + colourOf(on) + ")");
     pointAt(*d, 0, 0.25, 0.5, false);
     check(shown(kWhite), "the release and the click over it reach its script too (" + colourOf(on) + ")");
+}
+
+// GOAL (P4.766): a part of a figure the user takes with the mouse is drawn where the mouse is, with what hangs from it, and in its place again once let go.
+// WHY-THIS-SHAPE: the whole way, from the pointer's reports to the pictures handed out: that it is held exactly, and swings, is graded by we_render's bonesHeld. Held still for half a second, so a part that only passes there does not do.
+// GOAL (P4.767): pushed in every turn while it is hidden, in a scene that otherwise stands still, a figure stands still when it is shown.
+// WHY-THIS-SHAPE: only the daemon says when a push of a hidden figure is to be forgotten, and only a scene that asks for no frame keeps one waiting, so the script changes nothing else. Shown by the user's setting, as
+//       no turn comes between that and the picture. Every picture of the first second is looked at, and a push made later is seen to move it, or a figure that cannot move would pass.
+// CONTROL: control_batch.sh 2027-01-01 (T93a), Lavapipe, restored green, --phase puppetBones. backend/daemon/we_render/scene_renderer.cpp asScripted() passing over what is set (d_held) -> "FAIL: a part taken with the mouse ...". backend/daemon/we_scripts/scene_scripts.cpp takeBones() keeping what an answer no longer says (d_kept) -> "... the mouse lets go ...".
+//       backend/daemon/wallpaper_manager_scenes.cpp runSceneScriptsLocked() not calling dropUnseenPushes() after update() (d_hidden) -> "... pushed while it was hidden ..."; backend/daemon/we_render/scene_renderer.cpp dropUnseenPushes() dropping those of figures that are seen too (d_never) -> "... pushed once it is shown moves".
+// COVERAGE-ASSERT: the looks are counted, of which several may see one picture.
+void puppetBones(const Scenes& w) {
+    using namespace puppet_file;
+    // Parts 6 units wide: one 10 to the right of the middle, which springs, and one 10 below it.
+    const auto files = [](const std::string& spring) {
+        const std::vector<MdlBone> bones = {{-1, {0, 0}, {}}, {0, {10, 0}, {}, spring}, {1, {0, -10}, {}}};
+        return we_item::Files{{"shaders/puppet.vert", kSkinnedVertex}, {"shaders/puppet.frag", we_item::kPlain},
+                              {"models/p.mdl", puppetFile(bones, {{1, 7, -3, 13, 3, 0.5f, 0.5f}, {2, 7, -13, 13, -7, 0.5f, 0.5f}}, {}, {})},
+                              {"models/puppet.json", R"({"material": "materials/puppet.json", "puppet": "models/p.mdl"})"},
+                              {"materials/puppet.json", R"({"passes": [{"shader": "puppet", "blending": "translucent", "textures": ["white"]}]})"}};
+    };
+    const auto figure = [](const std::string& more) { return R"({"id": 1, "name": "figure", "image": "models/puppet.json", "origin": "50 25 0", "size": "40 40")" + more + "}"; };
+    const auto d = desk();
+    // Both parts there, and not where they would otherwise be.
+    const auto stands = [](const std::optional<Picture>& seen, double x, double y, double notX, double notY) {
+        return seen && white(seen->at(x, y)) && white(seen->at(x, y - 10)) && !white(seen->at(notX, notY)) && !white(seen->at(notX, notY - 10));
+    };
+    const auto comesTo = [&](double x, double y, double notX, double notY) { return waitFor(5s, [&] { return stands(picture(*d, 0), x, y, notX, notY); }); };
+
+    const std::string drag = R"(
+let holds = false;
+export function cursorDown() { holds = true; }
+export function cursorUp() { holds = false; }
+export function update(value) {
+    if (holds) thisLayer.setBoneTransform(1, Mat4.fromTranslation(new Vec3(input.cursorWorldPosition.x, input.cursorWorldPosition.y, 0)));
+    return value;
+}
+)";
+    if (!begins(*d, 0, w.write("593", figure(R"(, "alpha": )" + scripted(drag, "1")), "", files(R"({"se": true, "t": true, "ts": 200, "tf": 10, "tm": 200})")), "P4.766")) return;
+    pointAt(*d, 0, 0.6, 0.5);
+    if (!comesTo(60, 25, 40, 38)) return harnessFailure("the figure is not drawn in its place before it is taken");
+    pointAt(*d, 0, 0.6, 0.5, true);
+    pointAt(*d, 0, 0.4, 0.24, true);
+    bool held = comesTo(40, 38, 60, 25);
+    for (const auto until = Clock::now() + 500ms; held && Clock::now() < until;) held = stands(picture(*d, 0), 40, 38, 60, 25);
+    check(held, "a part taken with the mouse is drawn where the mouse is, with what hangs from it");
+    pointAt(*d, 0, 0.4, 0.24, false);
+    check(comesTo(60, 25, 40, 38), "a part the mouse lets go is drawn in its place again");
+
+    const std::string pushes = R"(
+let shown = false, since = null, again = false;
+export function applyUserProperties(changed) { if (changed.extra !== undefined) shown = changed.extra; }
+export function update(value) {
+    if (!shown) thisLayer.applyBonePhysicsImpulse(1, new Vec3(60, 0, 0));
+    else since ??= engine.runtime;
+    if (since !== null && !again && engine.runtime > since + 3) {
+        again = true;
+        thisLayer.applyBonePhysicsImpulse(1, new Vec3(600, 0, 0));
+    }
+    return value;
+}
+)";
+    const std::string hidden = figure(R"(, "visible": {"user": "extra", "value": false}, "alpha": )" + scripted(pushes, "1"));
+    if (!begins(*d, 0, w.write("594", hidden, "", files(R"({"se": true, "t": true, "ts": 40, "tf": 2, "tm": 200})")), "P4.767")) return;
+    if (!d->still(0, 1500ms)) return harnessFailure("the scene of a hidden figure went on being drawn");
+    give(*d, 0, {{"scene.extra", true}});
+    int looks = 0, away = 0;
+    std::optional<Clock::time_point> first;
+    const auto inPlace = [](const Picture& seen) { return white(seen.at(58, 25)) && white(seen.at(62, 25)) && white(seen.at(60, 15)); };
+    const auto any = [](const Picture& seen) {
+        for (std::size_t i = 0; i < seen.bgra.size(); i += 4) if (seen.bgra[i] > 200 && seen.bgra[i + 2] > 200) return true;
+        return false;
+    };
+    for (const auto until = Clock::now() + 8s; Clock::now() < until && (!first || Clock::now() < *first + 1s);) {
+        const auto seen = picture(*d, 0);
+        if (!seen) continue;
+        const MonitorStatus status = statusOf(*d, 0);
+        // Flung off the picture, it is not seen either: the setting has been drawn once nothing is owed for it.
+        if (!first && !any(*seen) && (status.renderOutstanding || Clock::now() < until - 5s)) continue;
+        if (!first) first = Clock::now();
+        ++looks, away += !inPlace(*seen);
+    }
+    if (looks < 10) return harnessFailure("only " + std::to_string(looks) + " pictures were looked at once the figure was shown");
+    check(away == 0, std::format("a figure pushed while it was hidden stands still when it is shown (away in {} of {} pictures)", away, looks));
+    check(waitFor(6s, [&] { const auto seen = picture(*d, 0); return seen && !inPlace(*seen); }), "the same figure pushed once it is shown moves");
+}
+
+// GOAL (P4.771, P4.772): with the mouse's own reports, in a scene that stands still, a picture attached to a figure's hand is pressed where it is drawn; and a part that a press has the script put elsewhere is found there by the next, by its number, with the picture on it, and not in the old place.
+// WHY-THIS-SHAPE: the whole way, from the reports to the pictures handed out: which place is which bone's is graded by we_render's bonesPressed and attachedPressed. Nothing asks for frames in the first scene, so what the scripts know of the figure is from before the press. The picture's colour counts the presses it
+//       heard, and each place pressed in vain is followed by one that counts: nothing else tells that the first was heard of. The colour is to stay for half a second, as it passes through the right one where too many are counted.
+// CONTROL: control_batch.sh 2027-01-01 (T93b), Lavapipe, restored green, --phase puppetPressed. backend/daemon/we_scripts/script_library.js: Layer's world place without the point (d_point) -> "FAIL: a picture attached to a figure that stands still is pressed where it is drawn"; placeOn() inside everywhere (d_any) -> "... is not pressed beside it";
+//       at() giving the number as it is and not as text (d_index) -> "... tells its number ..."; the bones back at their animation before the press is looked for (d_sets, d_old) -> "... is not found in its old place" and "... is found there by the next press".
+//       backend/daemon/we_scripts/scene_scripts.cpp pins() taking the first place only (d_once, d_left) -> "... attached to a part a script put elsewhere is pressed there" and "... is not pressed where the part was".
+void puppetPressed(const Scenes& w) {
+    using namespace puppet_file;
+    // A part 6 units wide, 10 to the right of the middle, with a point 9 above it.
+    const we_item::Files files = {{"shaders/puppet.vert", kSkinnedVertex}, {"shaders/puppet.frag", we_item::kPlain},
+                                  {"models/p.mdl", puppetFile({{-1, {0, 0}, {}}, {0, {10, 0}, {}}}, {{1, 7, -3, 13, 3, 0.5f, 0.5f}}, {}, {{"grip", 1, {0, 9}}})},
+                                  {"models/puppet.json", R"({"material": "materials/puppet.json", "puppet": "models/p.mdl"})"},
+                                  {"materials/puppet.json", R"({"passes": [{"shader": "puppet", "blending": "translucent", "textures": ["white"]}]})"}};
+    const auto figure = [](const std::string& more) { return R"({"id": 1, "name": "figure", "image": "models/puppet.json", "origin": "50 25 0", "size": "100 50")" + more + "}, "; };
+    // Red, and green, blue and yellow after one, two and three presses.
+    const std::string held = R"({"id": 2, "name": "held", "image": "models/colour.json", "parent": 1, "attachment": "grip", "origin": "0 0 0", "size": "8 6", "color": )" + scripted(R"(
+let heard = 0;
+export function cursorDown() { thisLayer.color = [new Vec3(0, 1, 0), new Vec3(0, 0, 1), new Vec3(1, 1, 0)][heard++] ?? new Vec3(1, 0, 1); }
+)", R"("1 0 0")") + "}";
+    const auto d = desk();
+    std::optional<Pixel> seen;
+    const auto comes = [&](double x, double y, Pixel want) { return waitFor(5s, [&] { return scene_rig::near(seen = pixelAt(*d, 0, x, y), want, 8); }); };
+    const auto stays = [&](double x, double y, Pixel want) {
+        bool held = comes(x, y, want);
+        for (const auto until = Clock::now() + 500ms; held && Clock::now() < until;) held = scene_rig::near(seen = pixelAt(*d, 0, x, y), want, 8);
+        return held;
+    };
+    const auto press = [&](double x, double y) {
+        for (const bool down : {false, true, false}) pointAt(*d, 0, x / 100, 1 - y / 50, down);
+    };
+    if (!begins(*d, 0, w.write("595", figure("") + held, "", files), "P4.772")) return;
+    if (!comes(60, 34, kRed)) return harnessFailure("the attached picture is not drawn in its place: " + colourOf(seen));
+    if (!d->still(0)) return harnessFailure("a scene that only waits for a press went on being drawn");
+    press(60, 34);
+    check(stays(60, 34, kGreen), "a picture attached to a figure that stands still is pressed where it is drawn (" + colourOf(seen) + ")");
+    press(50, 25);
+    press(60, 34);
+    check(stays(60, 34, kBlue), "a picture attached to a figure that stands still is not pressed beside it (" + colourOf(seen) + ")");
+
+    const std::string moves = R"(
+let at = null;
+export function cursorDown(event) { if (event.hitBox === '1') at = at === null ? 30 : 70; }
+export function update(value) { if (at !== null) thisLayer.setBoneTransform(1, Mat4.fromTranslation(new Vec3(at, 30, 0))); return value; }
+)";
+    if (!begins(*d, 0, w.write("596", figure(R"(, "alpha": )" + scripted(moves, "1")) + held, "", files), "P4.771")) return;
+    if (!comes(60, 34, kRed)) return harnessFailure("the attached picture is not drawn in its place before the part is moved: " + colourOf(seen));
+    press(60, 25);
+    const bool there = comes(30, 39, kRed);
+    check(there && white(pixelAt(*d, 0, 30, 30)) && !white(pixelAt(*d, 0, 60, 25)), "a press on a part without a name tells its number, which has the script put it elsewhere (" + colourOf(seen) + ")");
+    if (!there) return;
+    press(30, 39);
+    check(stays(30, 39, kGreen), "a picture attached to a part a script put elsewhere is pressed there (" + colourOf(seen) + ")");
+    press(60, 34);
+    press(30, 39);
+    check(stays(30, 39, kBlue), "a picture attached to a part a script put elsewhere is not pressed where the part was (" + colourOf(seen) + ")");
+    // Found in its old place, the part would be gone from under the second of these.
+    press(60, 25);
+    press(30, 39);
+    check(stays(30, 39, {255, 255, 0}), "a part a script put elsewhere is not found in its old place (" + colourOf(seen) + ")");
+    press(30, 30);
+    check(stays(70, 39, {255, 255, 0}), "a part a script put elsewhere is found there by the next press (" + colourOf(seen) + ")");
 }
 
 // Under all else, a layer that hears each click and counts it in its blue.
@@ -1670,7 +1817,7 @@ void clickEach(Desk& d, Size size, uint32_t clear, const std::vector<Click>& all
 //       would hear the click beside.
 // CONTROL: control_batch.sh 2026-12-27 (T84), each restored green, Lavapipe, --phase textClicks. backend/daemon/we_scripts/script_library.js: keptToSide() never moving (k_sides) -> "FAIL: a click on an anchored text ...", everything taken to be under the pointer (k_any) -> "FAIL: a click beside an anchored text ...". backend/daemon/we_render/scene_renderer.cpp tellTextBoxes(): the area centred on the origin
 //       (k_centred) -> "FAIL: a click beside a right-aligned text ...", its first half left out (k_half) -> "FAIL: a click on the side of a right-aligned text ...", all of it put left of the origin (k_padleft) -> "FAIL: a click beside a padded text ...", put too far right (k_padmiss) -> "FAIL: a click on the words of a padded text ...", too wide (k_wide) ->
-//       "FAIL: a click beside words that came later ...", told once (k_once) -> "FAIL: a click on words that came later ..."; backend/daemon/wallpaper_manager_scenes.cpp runSceneScriptsLocked() not calling it (k_daemon) -> the same. backend/daemon/we_scripts/scene_scripts.cpp layersJson() giving no layer a size (k_under) -> "... the layer under it hears the click".
+//       "FAIL: a click beside words that came later ...", told once (k_once) -> "FAIL: a click on words that came later ..."; backend/daemon/wallpaper_manager_scenes.cpp runSceneScriptsLocked() not calling it (k_daemon) -> the same. backend/daemon/we_scripts/scene_scripts.cpp layersJson() giving no layer a size (k_under) -> "... the layer under it hears the click". k_sides, k_any, k_daemon and k_under again 2027-01-01, T93c.
 void textClicks(const Scenes& w) {
     // White, and red once clicked.
     const auto text = [](int id, const std::string& words, const std::string& origin, const std::string& more) {
@@ -1703,7 +1850,7 @@ export function update() { return n > 0 ? new Vec3(1, 0, 0) : new Vec3(1, 1, 1);
 // GOAL (P4.725): of a layer attached to a composition layer a click counts on the part that is seen and not on the part that is cut off, also where the rectangle that cuts it is that of a composition layer further out.
 // WHY-THIS-SHAPE: both kinds in one scene, and the click on the cut-off part first: the layer under it hears it, so it is known to have been told before the attached one is found not to have heard it.
 // CONTROL: control_run.sh 2026-12-28 (T87), each restored green, Lavapipe, --phase cutClicks; backend/daemon/we_scripts/script_library.js seenAt(): only the layer's own rectangle asked (p_whole) -> "FAIL: a click on the cut-off part of an attached layer is not heard", the nearest composition layer's too (p_near) ->
-//       "a click on a part cut off by the composition layer further out is not heard", no attached layer ever hearing (p_none) -> "a click on the part that is seen is heard" and "... seen in both is heard".
+//       "a click on a part cut off by the composition layer further out is not heard", no attached layer ever hearing (p_none) -> "a click on the part that is seen is heard" and "... seen in both is heard". All three again 2027-01-01, T93c.
 void cutClicks(const Scenes& w) {
     // White, and red once clicked.
     const auto hears = [](int id, const std::string& origin, int parent) {
@@ -1844,6 +1991,7 @@ export function cursorUp() { thisScene.getLayer("layer2").visible = false; }
 //       and "... is not hit where its script put it (100)". backend/daemon/we_scripts/scene_scripts.cpp withPointer() telling the first
 //       state waiting and dropping the rest (r_onlyfirst, again 2026-12-27, T84, Lavapipe) -> "FAIL: three quick clicks ... (11000)". script_library.js eventsOf()
 //       giving no cursorEnter (g_noarrive) -> "FAIL: a small layer that follows the pointer hears it arrive".
+//       Those of turn() and eventsOf() again 2027-01-01, T93c, Lavapipe.
 void pointerRule(const Scenes& w) {
     const auto d = desk();
     std::optional<long> says;
@@ -2920,6 +3068,8 @@ int main() {
             givesWay(w);
         });
         if (phaseSelected("puppetScripts")) guardedPhase("puppetScripts", [&] { puppetScripts(w); });
+        if (phaseSelected("puppetBones")) guardedPhase("puppetBones", [&] { puppetBones(w); });
+        if (phaseSelected("puppetPressed")) guardedPhase("puppetPressed", [&] { puppetPressed(w); });
         if (phaseSelected("failedStop")) guardedPhase("failedStop", [&] { failedStop(w); });
         if (phaseSelected("memoryBack")) guardedPhase("memoryBack", [&] { memoryBack(w); });
         if (phaseSelected("pointerMoves")) guardedPhase("pointerMoves", [&] { pointerMoves(w); });

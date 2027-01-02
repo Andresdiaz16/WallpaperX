@@ -98,11 +98,6 @@ inline constexpr KnownMember kAll[] = {
     {of(ImageLayer), "playSingleAnimation()", Seen, Said::Puppet},
     {of(ImageLayer), "createAnimationLayer()", Seen, Said::Puppet},
     {of(ImageLayer), "destroyAnimationLayer()", Seen, Said::Puppet},
-    {of(ImageLayer), "getBone*", Seen, Said::Puppet},
-    {of(ImageLayer), "getLocalBone*", Seen, Said::Puppet},
-    {of(ImageLayer), "setBone*", Seen, Said::Puppet},
-    {of(ImageLayer), "setLocalBone*", Seen, Said::Puppet},
-    {of(ImageLayer), "applyBonePhysicsImpulse()", Seen, Said::Swinging},
     {of(ImageLayer), "getBlendShape*", Seen, Said::Puppet},
     {of(ImageLayer), "setBlendShapeWeight()", Seen, Said::Puppet},
     // Heard, not seen.
@@ -180,7 +175,6 @@ inline constexpr KnownMember kAll[] = {
     // A shortcut the user sets; and what a script keeps of what the user chose, asked for only where nothing keeps it.
     {of(Engine), "openUserShortcut()", Setting},
     {of(LocalStorage), "set()", Setting},
-    {of(Event), "hitBox", Unknown},
     {of(Handler), "animationEvent()", Seen, Said::Script},
     {of(Handler), "cameraEvent()", Unknown},
     // Told when a script removes a layer, which none can, and that is noted; and only within the editor.

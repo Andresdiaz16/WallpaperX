@@ -1647,9 +1647,11 @@ void WallpaperManager::runSceneScriptsLocked(SceneSession& session, SteadyTime n
     const SceneSession::Working running(session);
     // What is late already is not waited for again; what is asked anew is, or every answer after a late one would be late.
     scripts->collect();
+    session.renderer->dropUnseenPushes();
     if (!scripts->pending()) {
         session.renderer->tellTextBoxes();
         scripts->update(session.time(now), kScriptsWait);
+        session.renderer->dropUnseenPushes();
     }
     // Whether they follow the pointer is known from their answers, which may change it either way.
     session.statusOwed = session.statusOwed || scripts->goesOn() != session.status.scripted ||

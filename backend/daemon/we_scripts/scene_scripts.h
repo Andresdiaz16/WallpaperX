@@ -16,6 +16,7 @@
 #include "script_store.h"
 #include "sound_levels.h"
 #include "daemon/we_compat/particle_copies.h"
+#include "daemon/we_compat/puppet_swing.h"
 #include "daemon/we_compat/scene.h"
 #include "daemon/we_compat/scene_values.h"
 #include "unique_fd.h"
@@ -105,6 +106,31 @@ struct ScriptNote {
     std::string text;
 };
 
+// What scripts have a puppet's bones do. For whoever places them, once a frame; a screen that shares them finds the same.
+struct ScriptBones {
+    struct Set {
+        std::size_t bone = 0;
+        // Its place in the scene, else in its parent's space.
+        bool inScene = false;
+        PuppetMatrix place{};
+        bool operator==(const Set&) const = default;
+    };
+    struct Push {
+        // Along the scene's axes, in units a second; and about its parent's, in radians a second.
+        Vec3 way{};
+        Vec3 turn{};
+    };
+    // In the frame, each bone's once, in their order.
+    std::vector<Set> sets;
+    // To be done once, and taken out: first what is reset, each by its PuppetSwing::Yields::resetWith; then the pushes by bone, none of which was
+    // asked for before a reset of that bone.
+    std::vector<std::size_t> resets;
+    std::map<std::size_t, Push> pushes;
+    void done() { resets.clear(), pushes.clear(); }
+    // The SceneScripts::revision() of any one's last change.
+    std::uint64_t moved = 0;
+};
+
 class SceneScripts {
 public:
     struct Setup {
@@ -158,6 +184,23 @@ public:
             std::string name;
         };
         std::vector<Puppet> puppets;
+        // The bones of those puppets, by the layer's place, where a script may ask for them: each one's parent, before it, its place in
+        // that as no animation has moved it, and the box around what it moves, from left and bottom to right and top, in its own space.
+        struct Skeleton {
+            struct Bone {
+                std::string name;
+                std::optional<std::size_t> parent;
+                PuppetMatrix place{};
+                std::optional<std::array<double, 4>> box;
+                // A push that can move nothing is none.
+                PuppetSwing::Yields yields;
+            };
+            std::size_t layer = 0;
+            // Where the bones' space has its origin on the layer.
+            Vec2 middle{};
+            std::vector<Bone> bones;
+        };
+        std::vector<Skeleton> skeletons;
         ScriptStorage storage;
     };
 
@@ -282,6 +325,14 @@ public:
     // The box of a text layer, by its place in Scene::objects: its left and bottom edge from the layer's origin, and its size, in the
     // layer's units. It is the size scripts read, and where the pointer finds the layer. Told as they next run, for which it is no reason.
     void lays(std::size_t object, const Vec2& corner, const Vec2& size);
+    // Of the puppet at that place in Scene::objects, null for one not among Setup::skeletons. Held as those above.
+    ScriptBones* bones(std::size_t object);
+    // Its bones as the frame has them before what the scripts set of them, each in its parent's space. Told as they next run, for which it is no
+    // reason: so what scripts read is of the frame before.
+    void stands(std::size_t object, std::span<const PuppetMatrix> bones);
+    // The same of the point of its parent's puppet that the layer at that place in Scene::objects is pinned to, as the frame has it: on the parent,
+    // whose own place scripts know. Until it is told they take the layer to hang from its parent's origin.
+    void pins(std::size_t object, const PuppetMatrix& point);
     // The scene's particles as they run, so that scripts are told of those that come to their end by themselves.
     void watch(std::shared_ptr<const SceneParticles> particles) { m_particles = std::move(particles); }
     // The highest ScriptGiven::moved, ScriptRun::moved and ScriptParticles::moved there is: moves whenever one of those, or what spoke() says of a text, does.
@@ -395,6 +446,8 @@ private:
         bool told = true;
     };
     enum class Reply { Here, Late, Lost };
+    // Reads an answer's fields in turn.
+    class Reader;
 
     template <class Visit> static void eachField(const Scene& scene, Visit&& visit);
     std::string layersJson(const Scene& scene) const;
@@ -441,6 +494,12 @@ private:
     std::string withSounds(std::string message);
     // The same with the boxes lays() gave that they do not know.
     std::string withBoxes(std::string message);
+    // The same with how the bones stand.
+    std::string withBones(std::string message);
+    // The same with the points layers are pinned to.
+    std::string withPins(std::string message);
+    // Of an answer: what scripts set of bones, and how they push them.
+    bool takeBones(Reader& read);
     // The same with what localStorage holds that they do not know.
     std::string withStorage(std::string message);
     // The same with the particle layers that have come to their end by the scene's time `seconds`, by their place in m_systems.
@@ -457,6 +516,8 @@ private:
     void noteAsked(std::size_t target, ScriptObject object, std::string_view name);
     // Onto m_notes, without its text once the scene has logged its share.
     void log(ScriptNote note);
+    // Every bone is its animation's again.
+    void letBonesGo();
     // No process again: as if each script had been Stopped.
     void giveUp();
 
@@ -488,6 +549,23 @@ private:
         bool told = false;
     };
     std::map<std::size_t, Box> m_boxes;
+    // By Setup::Skeleton::layer, which has the place in Setup::skeletons too.
+    struct Skeleton {
+        std::size_t of = 0;
+        ScriptBones asked;
+        // Whether its animation layers that play something are on, by their place in m_fields.
+        std::vector<std::size_t> shows;
+        // stands()'s.
+        std::vector<PuppetMatrix> bones;
+        bool told = true;
+    };
+    std::map<std::size_t, Skeleton> m_skeletons;
+    // pins()'s.
+    struct Pin {
+        PuppetMatrix point{};
+        bool told = false;
+    };
+    std::map<std::size_t, Pin> m_pins;
     // Null until watch().
     std::shared_ptr<const SceneParticles> m_particles;
 

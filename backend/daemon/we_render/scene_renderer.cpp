@@ -1246,6 +1246,8 @@ struct SceneRenderer::Node {
     // Its skeleton, in m_puppets; and the point of its parent's it is pinned to, by its place in the parent puppet's attachments.
     std::optional<std::size_t> puppet;
     std::optional<std::size_t> pin;
+    // Its place in Scene::objects, where scripts are told of that point.
+    std::optional<std::size_t> told;
     // The nearest layer above it that what descends from it is drawn into, in m_effectLayers.
     std::optional<std::size_t> group;
     // As pose() left it: its transform with its ancestors'; how far of it the camera parallax and the sides of the screen moved them all, which is
@@ -1413,8 +1415,12 @@ struct SceneRenderer::PuppetLayer {
     std::vector<BonePose> pose;
     std::vector<Mat4> world;
     std::vector<Mat4> skin;
-    // Null where none of its bones swings. Else its places as posed, which `world` is that much off; and whether an animation layer has it.
+    // Null where none of its bones swings, and where no script asks for any. With either, its places as posed, which `world` is that much off; and
+    // whether an animation layer has it.
     std::shared_ptr<PuppetSwing> swing;
+    ScriptBones* scripted = nullptr;
+    // Its layer's place in Scene::objects.
+    std::size_t object = 0;
     std::vector<Mat4> local;
     bool animated = false;
     // Some draw bends its mesh by it.
@@ -1425,6 +1431,13 @@ struct SceneRenderer::PuppetLayer {
     bool carriesParticles = false;
     // Where they take its picture or its bones themselves.
     std::optional<PuppetPoses> poses;
+
+    // Where that attachment lies on its layer, its bone as posed now.
+    Mat4 pinned(std::size_t attachment) const
+    {
+        const PuppetAttachment& point = puppet->attachments[attachment];
+        return translationMatrix(middle[0], middle[1], 0) * world[point.bone] * point.place;
+    }
 };
 
 // Those one draw takes of what is left to draw: which, as stepParticles() left them; then how many of them fillParticles() wrote for the
@@ -2302,6 +2315,7 @@ public:
             planLayer(object, false);
             m_giveWay.step();
         }
+        const std::vector<std::size_t> pinned = pinnedForScripts();
         // One read by a layer before it was planned with that one.
         std::ranges::sort(m_plans, {}, [this](const LayerPlan& plan) { return m_rank[placeOf(*plan.object)]; });
         // compileAhead() plans no texts, though layers may read them.
@@ -2331,6 +2345,8 @@ public:
             for (Swinging& each : m_swinging) r.m_puppets[each.puppet].swing = std::move(each.motion);
             r.m_swings->puppets = std::move(puppets);
         }
+        for (PuppetLayer& puppet : r.m_puppets) puppet.scripted = r.m_scripts ? r.m_scripts->bones(puppet.object) : nullptr;
+        for (const std::size_t place : pinned) r.m_nodes[m_node.at(m_scene.objects[place].id)].told = place;
     }
 
 private:
@@ -2738,7 +2754,7 @@ private:
         if (scripts) places = scripts->places(m_scene);
         const bool fresh = !places;
         if (fresh) {
-            SceneScripts::Setup setup{.program = m_scripting->program, .language = m_scripting->language, .sizes = scriptSizes(), .cutBy = m_gathering, .pictures = r.m_scriptPictures, .puppets = {}, .storage = m_scripting->storage};
+            SceneScripts::Setup setup{.program = m_scripting->program, .language = m_scripting->language, .sizes = scriptSizes(), .cutBy = m_gathering, .pictures = r.m_scriptPictures, .puppets = {}, .skeletons = {}, .storage = m_scripting->storage};
             for (std::size_t place = 0; place < m_scene.objects.size(); ++place) {
                 const auto* image = std::get_if<ImageObject>(&m_scene.objects[place].content);
                 const Puppet* mesh = image != nullptr ? meshOf(*image) : nullptr;
@@ -2746,6 +2762,7 @@ private:
                 for (const auto& [i, animation] : playedBy(*image, *mesh)) {
                     setup.puppets.push_back({place, i, trackOf(*animation), playbackOf(image->animationLayers[i]), animation->name});
                 }
+                if (scriptsReach(m_scene.objects[place], place) && (scriptsMention("Bone") || scriptsMention("hitBox"))) setup.skeletons.push_back(skeletonOf(place, *image, *mesh));
             }
             setup.canvas = {double(r.m_canvasWidth), double(r.m_canvasHeight)};
             setup.screen = m_first ? Vec2{double(m_first->width), double(m_first->height)} : setup.canvas;
@@ -2781,11 +2798,27 @@ private:
 
     // Whether the scripts are to know the layer's size: if one of them reads any; or it has one of its own that may have a cursor event,
     // as the pointer is found over a layer by its size.
-    bool sizeCounts(const SceneObject& object) const
+    bool sizeCounts(const SceneObject& object) const { return scriptsMention("size") || mayHearPointer(object); }
+    bool mayHearPointer(const SceneObject& object) const
     {
-        return scriptsMention("size") || std::ranges::any_of(m_scripts, [place = placeOf(object)](const SceneScripts::Written& script) {
-                   return script.target.owner != ScriptTarget::Owner::Scene && script.target.object == place && script.script.contains("cursor");
-               });
+        return std::ranges::any_of(m_scripts, [place = placeOf(object)](const SceneScripts::Written& script) {
+            return script.target.owner != ScriptTarget::Owner::Scene && script.target.object == place && script.script.contains("cursor");
+        });
+    }
+
+    // The layers pinned to a puppet whose place counts for scripts, by their own place in the scene: as the pointer is to find that layer or one below
+    // it, or they ask for the bones or attachments of such a one.
+    std::vector<std::size_t> pinnedForScripts()
+    {
+        std::set<std::size_t> out;
+        for (const SceneObject& object : m_scene.objects) {
+            if (!r.m_scripts) break;
+            const bool counts = mayHearPointer(object) || r.m_scripts->bones(placeOf(object)) != nullptr || (scriptsMention("getAttachment") && scriptsReach(object));
+            for (const SceneObject* at = &object; counts && at != nullptr; at = at->parent ? m_byId.at(*at->parent) : nullptr) {
+                if (!at->attachment.empty() && r.m_nodes[node(*at)].pin) out.insert(placeOf(*at));
+            }
+        }
+        return {out.begin(), out.end()};
     }
 
     // SceneScripts::Setup::sizes: of the layers only their picture gives one.
@@ -2990,6 +3023,31 @@ private:
         return out;
     }
 
+    SceneScripts::Setup::Skeleton skeletonOf(std::size_t place, const ImageObject& image, const Puppet& puppet)
+    {
+        SceneScripts::Setup::Skeleton out{.layer = place, .middle = middleOf(image), .bones = {}};
+        const PuppetSwing motion(puppet.bones);
+        for (std::size_t i = 0; i < puppet.bones.size(); ++i) {
+            const PuppetBone& bone = puppet.bones[i];
+            out.bones.push_back({bone.name, bone.parent, bone.posed, std::nullopt, motion.yields(i)});
+        }
+        for (const PuppetVertex& vertex : puppet.vertices) {
+            // INFERRED: what a bone moves is what goes by it the most.
+            const std::size_t bone = vertex.bones[std::size_t(std::ranges::max_element(vertex.weights) - vertex.weights.begin())];
+            const ParticleVec at = applied(puppet.bones[bone].unbound, {vertex.position[0], vertex.position[1], vertex.position[2]}, 1);
+            auto& box = out.bones[bone].box;
+            if (!box) box = {at[0], at[1], at[0], at[1]};
+            box = {std::min((*box)[0], at[0]), std::min((*box)[1], at[1]), std::max((*box)[2], at[0]), std::max((*box)[3], at[1])};
+        }
+        return out;
+    }
+    // Where its mesh has its middle, in the layer's units. Not full-screen: puppetOf() gives such a layer no mesh.
+    std::array<double, 2> middleOf(const ImageObject& image)
+    {
+        const Corners rect = rectOf(image, false);
+        return {(rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2};
+    }
+
     // In m_puppets, for a layer whose puppet has a skeleton.
     std::optional<std::size_t> puppetLayer(const SceneObject& object, const ImageObject& image)
     {
@@ -2998,9 +3056,7 @@ private:
         const std::shared_ptr<const Puppet> puppet = std::move(*read);
         PuppetLayer made;
         made.puppet = puppet;
-        // Not full-screen: puppetOf() gives such a layer no mesh.
-        const Corners rect = rectOf(image, false);
-        made.middle = {(rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2};
+        made.middle = middleOf(image);
         for (const PuppetBone& bone : puppet->bones) {
             made.rest.push_back(poseOf(bone.posed));
             made.world.push_back(bone.parent ? made.world[*bone.parent] * bone.bind : bone.bind);
@@ -3016,6 +3072,8 @@ private:
                                    .made = playbackOf(layer),
                                    .run = r.m_scripts ? r.m_scripts->puppetRun(placeOf(object), i) : nullptr, .follows = std::move(follows)});
         }
+        made.object = placeOf(object);
+        if (r.m_scripts && r.m_scripts->bones(made.object) != nullptr) made.local.resize(puppet->bones.size());
         if (swingPlan(puppet->bones).swings()) {
             m_swinging.push_back({object.id, r.m_puppets.size(), swingOf(object.id, puppet->bones)});
             made.local.resize(puppet->bones.size());
@@ -6203,6 +6261,7 @@ private:
     std::vector<std::shared_ptr<SceneParticles::Running>> m_running;
     // The puppets that swing, by their place in r.m_puppets. Only the end of build() gives them their motion: the renderer before may draw
     // with it until then, and this one poses at the scene's start as it is built, with the bones as their animations have them.
+    // Nor does it take what scripts do to bones before then, or tell them of its own.
     struct Swinging {
         std::int64_t object = 0;
         std::size_t puppet = 0;
@@ -8821,6 +8880,16 @@ template <class OnField> static void eachLentField(const auto& lender, const Mom
     field(lender.brightness);
 }
 
+void SceneRenderer::dropUnseenPushes()
+{
+    const auto pushed = [](const PuppetLayer& puppet) { return puppet.scripted != nullptr && !puppet.scripted->pushes.empty(); };
+    if (std::ranges::none_of(m_puppets, pushed)) return;
+    if (!m_posed || m_posedRevision != allScriptsRevision()) showNodes();
+    for (const PuppetLayer& puppet : m_puppets) {
+        if (pushed(puppet) && !puppet.seen) puppet.scripted->pushes.clear();
+    }
+}
+
 // Calls `field` for every value the picture is made from as the scene stands, `sheet` for every
 // draw of a sprite sheet shown, `time` for every draw shown whose shader moves with g_Time and every puppet seen whose bones still swing, `carried` for every layer
 // shown with an effect shown that carries its picture over, and `puppet` for every animation layer shown of a puppet
@@ -9008,6 +9077,7 @@ SceneRenderer::ScriptRevision SceneRenderer::scriptRevision() const
                    [&](const Draw& draw) { moved = std::max(moved, draw.sheetRun != nullptr ? draw.sheetRun->moved : 0); }, [] {}, [] {},
                    [&](const PuppetLayer::Played& layer) { moved = std::max(moved, layer.run != nullptr ? layer.run->moved : 0); });
         for (const VideoLayer& video : m_videos) moved = std::max(moved, video.run != nullptr && videoSeen(video) ? video.run->moved : 0);
+        for (const PuppetLayer& puppet : m_puppets) moved = std::max(moved, puppet.scripted != nullptr && puppet.seen ? puppet.scripted->moved : 0);
         // Hidden ones too: what a script has them do begins as it says so, not as they are next seen.
         for (const ParticleLayer& layer : m_particleLayers) moved = std::max(moved, layer.values.run != nullptr ? layer.values.run->moved : 0);
         // What particles are given off by is mostly hidden itself.
@@ -9058,15 +9128,15 @@ void SceneRenderer::pose()
         node.world = translation(origin[0], origin[1], origin[2]) * rotation(2, angles[2]) * rotation(1, angles[1]) *
                      rotation(0, angles[0]) * scaling(scale[0], scale[1], scale[2]);
         if (node.pin) {
-            // Where the point lies on the parent's layer, its bone as posed now.
             const PuppetLayer& on = m_puppets[*m_nodes[*node.parent].puppet];
-            const PuppetAttachment& point = on.puppet->attachments[*node.pin];
-            node.world = translation(on.middle[0], on.middle[1], 0) * affine(on.world[point.bone] * point.place) * node.world;
+            const Mat4 point = on.pinned(*node.pin);
+            if (node.told) m_scripts->pins(*node.told, point);
+            node.world = affine(point) * node.world;
         }
         if (node.parent) node.world = m_nodes[*node.parent].world * node.world;
         if (node.parent && moves) node.world = translation(moved[0], moved[1], 0) * node.world;
         // Before those pinned to it, which come after it.
-        if (node.puppet && m_puppets[*node.puppet].swing) swingPuppet(m_puppets[*node.puppet], node, air);
+        if (node.puppet && (m_puppets[*node.puppet].swing || m_puppets[*node.puppet].scripted != nullptr)) swingPuppet(m_puppets[*node.puppet], node, air);
     }
     for (Draw& draw : m_draws) draw.frame = draw.sheet ? draw.sheet->showing(m_seconds, draw.sheetRun).frame : 0;
     if (!m_lenders.empty()) look(at);
@@ -9123,7 +9193,7 @@ void SceneRenderer::posePuppet(PuppetLayer& puppet, const Moment& at)
         }
     }
     if (!posed) return;
-    if (puppet.swing) {
+    if (puppet.swing || puppet.scripted != nullptr) {
         puppet.animated = played;
         std::ranges::transform(puppet.pose, puppet.local.begin(), poseMatrix);
     } else {
@@ -9133,15 +9203,84 @@ void SceneRenderer::posePuppet(PuppetLayer& puppet, const Moment& at)
 
 void SceneRenderer::swingPuppet(PuppetLayer& puppet, const Node& node, const PuppetSwing::Air& air)
 {
+    PuppetSwing* const swing = puppet.swing.get();
+    ScriptBones* const scripted = puppet.scripted;
     if (!puppet.seen && !puppet.carriesParticles) {
-        puppet.swing->unseen();
+        if (swing != nullptr) swing->unseen();
+        if (scripted != nullptr) scripted->done();
         return;
     }
     PuppetSwing::Drive drive{.seconds = m_seconds, .layer = {}, .local = puppet.local, .animated = puppet.animated, .air = air};
     // INFERRED: the camera parallax does not swing them; and screens that share the scene see it shifted otherwise.
     drive.layer = translationMatrix(-node.shift[0], -node.shift[1], 0) * node.world.matrix * translationMatrix(puppet.middle[0], puppet.middle[1], 0);
-    puppet.swing->advance(drive);
-    placeBones(puppet, puppet.swing->swung());
+    // `places` and what unset() makes are for frames where a script sets some.
+    const bool sets = scripted != nullptr && !scripted->sets.empty();
+    std::vector<PuppetMatrix> places;
+    const auto unset = [&puppet](const PuppetSwing* by) {
+        std::vector<PuppetMatrix> out = puppet.local;
+        for (std::size_t bone = 0; by != nullptr && bone < out.size(); ++bone) {
+            if (by->swings(bone)) out[bone] = by->swung()[bone];
+        }
+        return out;
+    };
+    // What does not swing moves what hangs from it, set by a script or not; one set in the scene lies there by where `by` has those above it.
+    const auto drivenBy = [&](const PuppetSwing& by) {
+        const std::vector<PuppetMatrix> set = asScripted(puppet, drive.layer, unset(&by));
+        places = puppet.local;
+        for (const ScriptBones::Set& each : scripted->sets) {
+            if (!swing->swings(each.bone)) places[each.bone] = set[each.bone];
+        }
+        drive.local = places;
+    };
+    if (sets && swing != nullptr) {
+        // In its first frame it has no places yet: they are as it hangs with nothing set, as what is set moves only what is below it.
+        std::optional<PuppetSwing> first;
+        if (!swing->begun()) first.emplace(*swing).advance(drive);
+        drivenBy(first ? *first : *swing);
+    }
+    const bool goesOn = swing == nullptr || swing->advance(drive);
+    if (scripted != nullptr && swing != nullptr && !scripted->resets.empty()) {
+        swing->reset(scripted->resets, drive);
+        // Where that laid what is above a bone set in the scene is known only now.
+        if (sets) {
+            drivenBy(*swing);
+            swing->reset(scripted->resets, drive);
+        }
+    }
+    std::span<const PuppetMatrix> shown = swing != nullptr ? swing->swung() : puppet.local;
+    if (scripted != nullptr) {
+        // Told without what they set.
+        if (sets) shown = places = unset(swing);
+        // At one moment again, as for another screen, what swings is already where they set it.
+        if (goesOn) m_scripts->stands(puppet.object, shown);
+        if (sets) shown = places = asScripted(puppet, drive.layer, std::move(places));
+    }
+    if (scripted != nullptr && swing != nullptr) {
+        for (const auto& [bone, push] : scripted->pushes) swing->push(bone, push.way, push.turn, shown);
+        for (const ScriptBones::Set& set : scripted->sets) {
+            if (swing->swings(set.bone)) swing->hold(set.bone, shown);
+        }
+    }
+    if (scripted != nullptr) scripted->done();
+    placeBones(puppet, shown);
+}
+
+std::vector<PuppetMatrix> SceneRenderer::asScripted(const PuppetLayer& puppet, const PuppetMatrix& space, std::vector<PuppetMatrix> places) const
+{
+    std::vector<PuppetMatrix> scene(places.size());
+    auto set = puppet.scripted->sets.begin();
+    for (std::size_t bone = 0; bone < places.size(); ++bone) {
+        const auto parent = puppet.puppet->bones[bone].parent;
+        const PuppetMatrix& above = parent ? scene[*parent] : space;
+        if (set != puppet.scripted->sets.end() && set->bone == bone) {
+            const auto back = set->inScene ? affineInverse(above) : std::nullopt;
+            if (!set->inScene) places[bone] = set->place;
+            else if (back) places[bone] = product(*back, set->place);
+            ++set;
+        }
+        scene[bone] = product(above, places[bone]);
+    }
+    return places;
 }
 
 // Each bone's world and skin from its place in its parent's space: `given`, or where that is empty its pose's.

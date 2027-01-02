@@ -53,6 +53,7 @@ NotDrawn::About aboutOf(NotDrawnKind kind)
     switch (kind) {
     case Puppet:
     case Swinging:
+    case Reaching:
         return Bones;
     // INFERRED: of a tilted layer only itself is seen with a depth, not what hangs from it.
     case Tilted:
